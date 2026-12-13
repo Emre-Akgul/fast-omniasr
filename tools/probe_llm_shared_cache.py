@@ -1,4 +1,4 @@
-"""Compare FP32 batched decoder outputs with an experimental shared K/V buffer."""
+"""Compare batched decoder outputs with an experimental shared K/V buffer on CPU."""
 
 import argparse
 import json
@@ -22,8 +22,13 @@ def export(source, output, *, right_padded=False):
     if not {"context", "tokens", "key_padding", "position_ids"} <= inputs.keys():
         raise ValueError("Expected a published batched decoder")
     cache = [value for value in graph.input if value.name.startswith("past_")]
-    if not cache or any(value.type.tensor_type.elem_type != TensorProto.FLOAT for value in cache):
-        raise ValueError("Expected an FP32 cache")
+    cache_types = {value.type.tensor_type.elem_type for value in cache}
+    if cache_types == {TensorProto.FLOAT16}:
+        half_cache = True
+    elif cache_types == {TensorProto.FLOAT}:
+        half_cache = False
+    else:
+        raise ValueError("Expected a homogeneous FP32 or FP16 cache")
     heads = cache[0].type.tensor_type.shape.dim[2].dim_value
     producers = {out: node for node in graph.node for out in node.output}
     layers = [node for node in graph.node if node.op_type == "Softmax"]
@@ -49,22 +54,36 @@ def export(source, output, *, right_padded=False):
         query = producer(dot.input[0], "Transpose").input[0]
         attention = attend[softmax.output[0]]
         reshape = reshapes[transposes[attention.output[0]].output[0]]
-        joins = [producer(producer(name, "Transpose").input[0], "Concat")
-                 for name in (dot.input[1], attention.input[1])]
+        cache_values = [producer(name, "Transpose").input[0]
+                        for name in (dot.input[1], attention.input[1])]
+        if half_cache:
+            cache_values = [producer(name, "Cast").input[0] for name in cache_values]
+        joins = [producer(name, "Concat") for name in cache_values]
         past = [f"past_{kind}_{i}" for kind in ("key", "value")]
         if [join.input[0] for join in joins] != past:
             raise ValueError(f"Unexpected cache order in decoder layer {i}")
         qkv = [f"shared_{kind}_{i}" for kind in ("q", "k", "v")]
-        nodes = [helper.make_node("Reshape", [value, "shared_qkv_shape"], [name])
-                 for value, name in zip([query, *(join.input[1] for join in joins)], qkv)]
+        nodes = []
+        attention_output = reshape.output[0]
+        if half_cache:
+            nodes.append(helper.make_node("Cast", [query], [f"shared_query_half_{i}"],
+                                          to=TensorProto.FLOAT16))
+            query = f"shared_query_half_{i}"
+            attention_output += "_shared_half"
+        nodes.extend(helper.make_node("Reshape", [value, "shared_qkv_shape"], [name])
+                     for value, name in zip([query, *(join.input[1] for join in joins)], qkv,
+                                            strict=True))
         attention_inputs = [*qkv, *past, "sequence_ends", "total_length"]
         if not right_padded:
             attention_inputs += ["", "", "", "padding_bias"]
         nodes.append(helper.make_node(
             "GroupQueryAttention", attention_inputs,
-            [reshape.output[0], f"present_key_{i}", f"present_value_{i}"],
+            [attention_output, f"present_key_{i}", f"present_value_{i}"],
             domain="com.microsoft", num_heads=heads, kv_num_heads=heads,
         ))
+        if half_cache:
+            nodes.append(helper.make_node("Cast", [attention_output], [reshape.output[0]],
+                                          to=TensorProto.FLOAT))
         replacements[reshape.output[0]] = nodes
 
     if right_padded:
@@ -127,7 +146,8 @@ def export(source, output, *, right_padded=False):
         ])
     else:
         graph.input.append(helper.make_tensor_value_info(
-            "padding_bias", TensorProto.FLOAT, ["batch", 1, "query", "total"]))
+            "padding_bias", TensorProto.FLOAT16 if half_cache else TensorProto.FLOAT,
+            ["batch", 1, "query", "total"]))
     for value in [*graph.input, *graph.output]:
         if value.name.startswith(("past_", "present_")):
             dims = value.type.tensor_type.shape.dim
@@ -139,18 +159,43 @@ def export(source, output, *, right_padded=False):
     onnx.save(model, output)
 
 
-def compare(directory, steps, prefix_lengths=(11, 17), *, right_padded=False):
+def compare(directory, steps, prefix_lengths=(11, 17), *, right_padded=False, device="cpu"):
     source = directory / "decoder_batched.onnx"
+    provider = "CUDAExecutionProvider" if device == "cuda" else "CPUExecutionProvider"
+    if provider not in ort.get_available_providers():
+        raise RuntimeError(f"ONNX Runtime provider unavailable: {provider}")
+    if device == "cuda":
+        signature = onnx.load(source, load_external_data=False).graph.input
+        if not right_padded or signature[2].type.tensor_type.elem_type != TensorProto.FLOAT16:
+            raise ValueError("The CUDA probe requires right padding and an FP16 cache")
+        ort.preload_dlls()
     # Keep external-data paths relative to the same weight directory.
-    with tempfile.NamedTemporaryFile(suffix=".onnx", dir=directory) as temporary:
+    with (tempfile.NamedTemporaryFile(suffix=".onnx", dir=directory) as temporary,
+          tempfile.TemporaryDirectory(prefix="shared-cache-profile-") as profiles):
         output = Path(temporary.name)
         export(source, output, right_padded=right_padded)
-        opts, _keepalive = _decoder_options(directory)
-        reference = ort.InferenceSession(str(source), opts, providers=["CPUExecutionProvider"])
-        experiment = ort.InferenceSession(str(output), opts, providers=["CPUExecutionProvider"])
+        if device == "cpu" and (directory / "decoder_weights.json").is_file():
+            opts, _keepalive = _decoder_options(directory)
+        else:
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = 4
+            opts.add_session_config_entry("session.disable_prepacking", "1")
+        reference = ort.InferenceSession(str(source), opts, providers=[provider])
+        if device == "cuda":
+            opts.enable_profiling = True
+            opts.profile_file_prefix = str(Path(profiles) / "shared-cache")
+        experiment = ort.InferenceSession(str(output), opts, providers=[provider])
+        for session in (reference, experiment):
+            session.disable_fallback()
+            if session.get_providers()[0] != provider:
+                raise RuntimeError(f"ONNX Runtime could not initialize {provider}")
         cache_names = [value.name for value in reference.get_inputs()
                        if value.name.startswith("past_")]
-        _, _, heads, width = reference.get_inputs()[2].shape
+        cache_input = reference.get_inputs()[2]
+        _, _, heads, width = cache_input.shape
+        half_cache = cache_input.type == "tensor(float16)"
+        cache_dtype = np.dtype("float16" if half_cache else "float32")
+        atol, rtol = (1e-2, 6e-3) if half_cache else (5e-4, 1e-3)
         hidden = reference.get_inputs()[0].shape[-1]
         lengths = np.array(prefix_lengths, dtype=np.int64)
         prefix = int(max(lengths))
@@ -163,11 +208,10 @@ def compare(directory, steps, prefix_lengths=(11, 17), *, right_padded=False):
             context[row, :offset] = 0
             right_context[row, :length] = context[row, offset:]
         token = np.zeros((2, 1), np.int64)
-        initial = [np.empty((2, 0, heads, width), np.float32) for _ in cache_names]
-        buffers = [ort.OrtValue.ortvalue_from_shape_and_type((2, heads, capacity, width),
-                                                            np.float32) for _ in cache_names]
-        for buffer in buffers:
-            buffer.update_inplace(np.zeros((2, heads, capacity, width), dtype=np.float32))
+        initial = [np.empty((2, 0, heads, width), cache_dtype) for _ in cache_names]
+        buffers = [ort.OrtValue.ortvalue_from_numpy(
+            np.zeros((2, heads, capacity, width), dtype=cache_dtype), device)
+                   for _ in cache_names]
         worst = 0.0
         reference_times, shared_times = [], []
         for step in range(steps):
@@ -201,7 +245,7 @@ def compare(directory, steps, prefix_lengths=(11, 17), *, right_padded=False):
                 )
             else:
                 inputs["padding_bias"] = np.where(
-                    padding & (queries[:, None] != keys), -np.inf, 0).astype(np.float32)
+                    padding & (queries[:, None] != keys), -np.inf, 0).astype(cache_dtype)
                 inputs["sequence_ends"] = np.full(2, total - 1, np.int32)
             inputs["total_length"] = np.array(total, np.int32)
             for name, value in inputs.items():
@@ -219,16 +263,24 @@ def compare(directory, steps, prefix_lengths=(11, 17), *, right_padded=False):
                 if right_padded:
                     for row, offset in enumerate(offsets):
                         np.testing.assert_allclose(actual_cache[row, :total - offset],
-                                                   wanted[row, offset:], rtol=1e-3, atol=5e-4)
+                                                   wanted[row, offset:], rtol=rtol, atol=atol)
                 else:
-                    np.testing.assert_allclose(actual_cache, wanted, rtol=1e-3, atol=5e-4)
+                    np.testing.assert_allclose(actual_cache, wanted, rtol=rtol, atol=atol)
             logits = result[0].numpy()
             worst = max(worst, float(np.max(np.abs(logits - expected))))
-            np.testing.assert_allclose(logits, expected, rtol=1e-3, atol=5e-4)
+            np.testing.assert_allclose(logits, expected, rtol=rtol, atol=atol)
             np.testing.assert_array_equal(logits.argmax(axis=1), expected.argmax(axis=1))
             token = expected.argmax(axis=1)[:, None]
             context = context[:, :0]
+        if device == "cuda":
+            events = json.loads(Path(experiment.end_profiling()).read_text())
+            kernels = [event["args"].get("provider") for event in events
+                       if event.get("args", {}).get("op_name") == "GroupQueryAttention"
+                       and event["name"].endswith("_kernel_time")]
+            if not kernels or any(kernel != provider for kernel in kernels):
+                raise RuntimeError("The shared-cache attention did not run entirely on CUDA")
         return {
+            "device": device,
             "onnxruntime": ort.__version__,
             "threads": 4,
             "prefix_lengths": list(prefix_lengths),
@@ -242,7 +294,8 @@ def compare(directory, steps, prefix_lengths=(11, 17), *, right_padded=False):
             "shared_decode_median_seconds": (statistics.median(shared_times[1:])
                                              if steps > 1 else None),
             "static_capacity_positions": capacity,
-            "static_cache_bytes": len(buffers) * 2 * heads * capacity * width * 4,
+            "cache_dtype": cache_dtype.name,
+            "static_cache_bytes": len(buffers) * 2 * heads * capacity * width * cache_dtype.itemsize,
         }
 
 
@@ -252,6 +305,7 @@ if __name__ == "__main__":
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--prefix-lengths", nargs=2, type=int, default=(11, 17))
     parser.add_argument("--right-padded", action="store_true")
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     args = parser.parse_args()
     if args.steps < 1:
         parser.error("--steps must be positive")
@@ -263,4 +317,4 @@ if __name__ == "__main__":
         if max(args.prefix_lengths) + args.steps > context_limit:
             parser.error("The prefix and decoding steps exceed the model context limit")
     print(json.dumps(compare(args.directory, args.steps, args.prefix_lengths,
-                             right_padded=args.right_padded), indent=2))
+                             right_padded=args.right_padded, device=args.device), indent=2))

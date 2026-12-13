@@ -374,12 +374,12 @@ def test_batched_decoder_matches_separate_variable_length_prefixes(tmp_path, cac
             past = end
 
 
-@pytest.mark.parametrize("right_padded", [False, True])
-def test_shared_cache_probe_preserves_batched_attention(tmp_path, right_padded):
+@pytest.mark.parametrize(("right_padded", "half_cache"), [(False, False), (True, False), (True, True)])
+def test_shared_cache_probe_preserves_batched_attention(tmp_path, right_padded, half_cache):
     lowering = load("onnx_lowering", ROOT / "tools/llm_onnx_graphs.py")
     batched = load("batch_export", ROOT / "tools/export_batched_decoder.py")
     probe = load("shared_cache_probe", ROOT / "tools/probe_llm_shared_cache.py")
     with torch.inference_mode():
         lowering.export_decoder(traced_decoder(tmp_path), tmp_path)
-    batched.export(tmp_path / "decoder.onnx", tmp_path / "decoder_batched.onnx")
+    batched.export(tmp_path / "decoder.onnx", tmp_path / "decoder_batched.onnx", half_cache=half_cache)
     probe.compare(tmp_path, 8, right_padded=right_padded)
