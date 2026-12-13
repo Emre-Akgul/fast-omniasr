@@ -173,7 +173,7 @@ def activation_matmuls(path: Path) -> list[str]:
     [heads, frames, frames] attention tensors of every layer."""
     import onnx
 
-    graph = onnx.load(path).graph
+    graph = onnx.load(path, load_external_data=False).graph
     weights = {tensor.name for tensor in graph.initializer}
     names = [node.name for node in graph.node
              if node.op_type == "MatMul" and not weights.intersection(node.input)]
@@ -192,6 +192,7 @@ def quantize(variant: str, ctc: Path, out: Path, calibration_clips: list[Path] |
 
         quantize_dynamic(source, target, op_types_to_quantize=QUANTIZED_OPS, per_channel=True,
                          weight_type=QuantType.QInt8,
+                         use_external_data_format=file_bytes(source) >= 1 << 30,
                          nodes_to_exclude=activation_matmuls(source))
     elif variant == "int8-static":
         from onnxruntime.quantization import (
@@ -294,6 +295,10 @@ def make_transcriber(variant: str, path: Path, tokenizer: Path, device: str, thr
 
     if variant in ENGINE_VARIANTS:
         model = OmniASR(path, tokenizer, backend="tensorrt")
+        return lambda waveform, rate: model.transcribe_numpy(waveform, rate).text
+    if device == "cpu" and variant in ("fp32", "int8-dynamic"):
+        model = OmniASR(path, tokenizer, threads=threads,
+                        precision="fp32" if variant == "fp32" else "int8")
         return lambda waveform, rate: model.transcribe_numpy(waveform, rate).text
     import onnxruntime as ort
 
@@ -475,6 +480,10 @@ def evaluate(args) -> int:
     gates = json.loads(args.gates.read_text(encoding="utf-8"))
     variants = args.variants or list(gates["variants"][args.device])
     check_device_variants(args.device, variants)
+    if args.relative_to_fp32:
+        if "fp32" not in variants:
+            raise SystemExit("--relative-to-fp32 requires the fp32 variant")
+        variants = ["fp32", *(variant for variant in variants if variant != "fp32")]
     languages = args.languages or list(manifest["languages"])
     per_language = args.per_language or thresholds["per_language"]
     if args.gate and (per_language != thresholds["per_language"]
@@ -525,13 +534,20 @@ def evaluate(args) -> int:
     speed_reference = results.get(gates["speed_reference"][args.device])
     if speed_reference is not None and "error" in speed_reference:
         speed_reference = None
+    baselines = thresholds["languages"]
+    if args.relative_to_fp32:
+        if "error" in results["fp32"]:
+            raise SystemExit("Cannot gate against the measured fp32 model: " + results["fp32"]["error"])
+        baselines = {
+            language: {f"baseline_{metric}": score[metric] for metric in ("wer", "cer")}
+            for language, score in results["fp32"]["languages"].items()
+        }
     decisions = {}
     for variant, result in results.items():
         if "error" in result:
             decisions[variant] = {"ship": False, "reasons": [result["error"]]}
             continue
-        quality = quality_failures(result["languages"], thresholds["languages"], gates,
-                                   manifest)
+        quality = quality_failures(result["languages"], baselines, gates, manifest)
         if variant in gates["shipped"][args.device]:
             decisions[variant] = {"ship": None, "reasons": ["already shipped (reference)"],
                                   "quality_failures": quality}
@@ -546,6 +562,21 @@ def evaluate(args) -> int:
               "environment": environment(args.device), "variants": results,
               "decisions": decisions}
     if args.report:
+        if args.relative_to_fp32:
+            from publish_hub import sha256
+
+            from fast_omniasr._onnx_deps import external_data_locations
+
+            report["quality_reference"] = "measured_fp32"
+            for variant, result in results.items():
+                if variant not in ONNX_VARIANTS or "error" in result:
+                    continue
+                path = variant_path(variant, args.ctc, args.variants_dir)
+                result["assets"] = {
+                    asset.relative_to(path.parent).as_posix(): sha256(asset)
+                    for asset in [path, *(path.parent / name for name in external_data_locations(path))]
+                }
+            report["tokenizer_sha256"] = sha256(tokenizer)
         args.report.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n",
                                encoding="utf-8")
     for variant, decision in decisions.items():
@@ -633,6 +664,8 @@ def main(argv=None) -> int:
     ev.add_argument("--cache-dir", type=Path, help="dataset download cache")
     ev.add_argument("--gate", action="store_true",
                     help="exit 1 unless at least one candidate passes every gate")
+    ev.add_argument("--relative-to-fp32", action="store_true",
+                    help="use the measured FP32 graph as the per-language quality reference")
     ev.add_argument("--report", type=Path)
     args = parser.parse_args(argv)
     if args.command == "calibration":

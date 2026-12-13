@@ -80,7 +80,7 @@ fast-omniasr diagnose
 
 Output is UTF-8. With `--json`, `transcribe` writes one JSON object per line, one per audio file, with the same fields as the result object plus `path`. A file that fails gets `path` and `error` instead, the rest still run, and the exit code is 1. `inspect` and `diagnose` write one JSON object and `languages` one JSON array. Options for the other model kind, such as `--lang` on CTC, are usage errors. `--chunk-length` and `--vad` imply `--long`, which uses `transcribe_long`. `diagnose` loads no model and lists versions, ONNX Runtime providers, whether TensorRT imports, and cached models. `inspect` loads the model, so it needs the same extras as `transcribe`. `languages` downloads only the code table and prints codes in lower case, and `--lang` accepts either case. `python -m fast_omniasr` works the same way. `--beam-size`, `--lm`, `--lm-weight`, `--word-bonus`, `--hotword` (repeatable) and `--hotword-weight` select CTC beam search (see below); `--beam-size` also sets the LLM's beam search.
 
-### Precision (fp32, fp16, bf16)
+### Precision (fp32, fp16, bf16, int8)
 
 Every published model — CTC and LLM — ships float32 graphs plus `fp16/` and `bf16/`
 variants. Pass `precision=` to `from_pretrained`; only that variant (and the shared
@@ -95,6 +95,7 @@ model = OmniASR.from_pretrained("EmreAkgul/omniASR-CTC-1B-v2-ONNX", device="cuda
 | `fp32` (default) | CPU, CUDA | Reference; matches fairseq2 |
 | `fp16` | CPU, CUDA | MatMul weights in half precision: roughly half the download and weight memory, ~1.5-2.5x faster on GPU; no speedup on CPU |
 | `bf16` | CUDA on Ampere or newer GPUs | Same as fp16 with bfloat16; ONNX Runtime has no CPU bf16 kernels |
+| `int8` | CPU (CTC ONNX) | Dynamic quantization. Requires an `int8/model.onnx` variant in the model repository. |
 
 Only the MatMul weights are converted (`tools/convert_precision.py`): convolutions,
 normalization, softmax, audio inputs and logits stay float32, because a fully fp16 graph
