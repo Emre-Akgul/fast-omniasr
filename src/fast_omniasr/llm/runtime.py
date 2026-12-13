@@ -634,7 +634,7 @@ class OmniASRLLM:
                                                  result.stop_reason))
         reasons = [chunk.stop_reason for chunk in results if chunk.stop_reason != "eos"]
         return LLMTranscription(
-            " ".join(chunk.text for chunk in results if chunk.text),
+            " ".join(text for chunk in results if (text := chunk.text.strip())),
             [token for chunk in results for token in chunk.token_ids],
             reasons[0] if reasons else "eos",
             tuple(results),
