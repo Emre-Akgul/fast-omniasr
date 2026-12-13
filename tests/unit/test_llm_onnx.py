@@ -372,3 +372,67 @@ def test_batched_decoder_matches_separate_variable_length_prefixes(tmp_path, cac
             reference = [traced.decode_step(torch.from_numpy(tokens[i:i + 1]), pair[1])
                          for i, pair in enumerate(reference)]
             past = end
+
+
+@pytest.mark.parametrize(("right_padded", "half_cache"), [(False, False), (True, False), (True, True)])
+def test_shared_cache_probe_preserves_batched_attention(tmp_path, right_padded, half_cache):
+    lowering = load("onnx_lowering", ROOT / "tools/llm_onnx_graphs.py")
+    batched = load("batch_export", ROOT / "tools/export_batched_decoder.py")
+    probe = load("shared_cache_probe", ROOT / "tools/probe_llm_shared_cache.py")
+    with torch.inference_mode():
+        lowering.export_decoder(traced_decoder(tmp_path), tmp_path)
+    bundle = tmp_path
+    if half_cache:
+        converter = load("precision_converter", ROOT / "tools/convert_precision.py")
+        bundle = tmp_path / "fp16"
+        converter.convert_graph(tmp_path / "decoder.onnx", bundle / "decoder.onnx", "fp16")
+    batched.export(bundle / "decoder.onnx", bundle / "decoder_batched.onnx", half_cache=half_cache)
+    probe.compare(bundle, 8, right_padded=right_padded)
+
+
+@pytest.mark.parametrize("half_cache", [False, True])
+def test_shared_cache_runtime_compacts_once_and_updates_remaining_rows_in_place(tmp_path, half_cache):
+    from fast_omniasr.llm.onnx_backend import decoder_session, session
+    from fast_omniasr.llm.shared_cache import SharedCacheBatch
+
+    lowering = load("onnx_lowering", ROOT / "tools/llm_onnx_graphs.py")
+    batched = load("batch_export", ROOT / "tools/export_batched_decoder.py")
+    probe = load("shared_cache_probe", ROOT / "tools/probe_llm_shared_cache.py")
+    with torch.inference_mode():
+        model = traced_decoder(tmp_path)
+        lowering.export_decoder(model, tmp_path)
+    bundle = tmp_path
+    if half_cache:
+        converter = load("precision_converter", ROOT / "tools/convert_precision.py")
+        bundle = tmp_path / "fp16"
+        converter.convert_graph(tmp_path / "decoder.onnx", bundle / "decoder.onnx", "fp16")
+    source = bundle / "decoder_batched.onnx"
+    target = bundle / "decoder_shared.onnx"
+    batched.export(bundle / "decoder.onnx", source, half_cache=half_cache)
+    probe.export(source, target, right_padded=True)
+    if half_cache:
+        decoder = session(target, "cpu")
+    else:
+        decoder, keepalive = decoder_session(bundle, target.name)
+        assert keepalive
+    tolerance = 1e-3 if half_cache else 1e-5
+    shared = SharedCacheBatch(decoder, capacity=12)
+    context = np.random.default_rng(9).normal(size=(2, 7, 32)).astype(np.float32)
+    context[0, :3] = 0
+    padding = np.array([3, 0])
+    token = np.zeros((2, 1), dtype=np.int64)
+    logits, cache = shared.run_batch(context, token, None, padding, 0)
+    assert all(value.dtype == (np.float16 if half_cache else np.float32) for value in cache)
+    with torch.inference_mode():
+        expected, state = model.prefill(torch.from_numpy(context[:1, 3:]),
+                                        torch.from_numpy(token[:1]))
+        np.testing.assert_allclose(logits[:1], expected.numpy(), atol=tolerance)
+        cache = shared.select_cache_rows(cache, [0])
+        identities = [value.ctypes.data for value in cache]
+        token = logits[:1].argmax(axis=1)[:, None]
+        for past in range(8, 11):
+            logits, cache = shared.run_batch(context[:1, :0], token, cache, padding[:1], past)
+            expected, state = model.decode_step(torch.from_numpy(token), state)
+            np.testing.assert_allclose(logits, expected.numpy(), atol=tolerance)
+            assert [value.ctypes.data for value in cache] == identities
+            token = logits.argmax(axis=1)[:, None]
