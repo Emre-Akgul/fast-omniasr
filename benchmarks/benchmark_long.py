@@ -82,9 +82,8 @@ def configurations(args):
         for kind in args.models:
             for device in args.devices:
                 for precision in args.precisions:
-                    if ((device == "cpu" and precision == "bf16" and engine == "fast-omniasr")
-                            or (device == "cpu" and precision == "fp16" and engine == "upstream")):
-                        continue  # backend lacks required CPU kernels for these modes
+                    if device == "cpu" and precision == "bf16" and engine == "fast-omniasr":
+                        continue  # the ONNX loader does not support BF16 CTC or LLM on CPU
                     for batch in args.batch_sizes:
                         yield engine, kind, device, precision, batch, "published"
                         if args.ctc_batch_export and engine == "fast-omniasr" and kind == "ctc":

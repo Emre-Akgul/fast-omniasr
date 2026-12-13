@@ -22,6 +22,7 @@ pass. Model loading is measured separately. Memory is peak usage per process.
 | CTC | upstream | CUDA | FP32 | 1 | 21.41% | 2.23 s | 2,132 MiB | 2,388 MiB |
 | LLM | fast-omniasr | CPU | FP32 | 1 | 10.62% | 750.00 s | 7,972 MiB | — |
 | LLM | fast-omniasr | CPU | FP32 | 4 | 10.62% | 660.61 s | 13,319 MiB | — |
+| LLM | upstream | CPU | FP32 | 1 | 10.62% | 719.36 s | 13,224 MiB | — |
 | LLM | fast-omniasr | CUDA | FP32 | 1 | 10.62% | 52.63 s | 4,606 MiB | 9,696 MiB |
 | LLM | fast-omniasr | CUDA | FP32 | 4 | 10.62% | 32.22 s | 1,401 MiB | 15,852 MiB |
 | LLM | upstream | CUDA | FP32 | 1 | 10.62% | 56.89 s | 7,116 MiB | 7,902 MiB |
@@ -32,7 +33,7 @@ serial and batched transcripts, model revisions, and the recording checksum. The
 published CTC ONNX graph runs serially with either requested batch size. Rows labeled
 `fast-omniasr batch export` use a separate batch-capable graph.
 
-The linked report currently contains 46 of the 52 planned cases. The remaining cases are still running.
+The linked report currently contains 50 of the 56 planned cases. The remaining cases are still running.
 
 ```bash
 python benchmarks/benchmark_long.py --output benchmarks/long_form.json \
