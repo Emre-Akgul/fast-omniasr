@@ -12,9 +12,11 @@ import numpy as np
 from ..audio import DEFAULT_CHUNK_LENGTH, load_audio, prepare_audio, prepare_chunks
 from ..options import (
     check_batch_size,
+    check_beam_size,
     check_device,
     check_device_index,
     check_flag,
+    check_positive_integer,
     resolve_threads,
 )
 from ..precision import check_precision
@@ -75,11 +77,6 @@ def _bf16_near_tie(logits, generated, penalty):
     _, exponent = math.frexp(float(max(abs(first), abs(second))))
     return first - second <= math.ldexp(1.0, exponent - 7)
 
-
-def _check_beam_size(beam_size) -> int:
-    if not isinstance(beam_size, int) or isinstance(beam_size, bool) or beam_size < 1:
-        raise ValueError(f"beam_size must be a positive integer, got {beam_size!r}")
-    return beam_size
 
 
 def _log_probs(logits, generated, penalty) -> np.ndarray:
@@ -576,14 +573,9 @@ class OmniASRLLM:
         if getattr(self, "closed", False):
             raise RuntimeError("This OmniASRLLM model is closed")
         repetition_penalty = _check_repetition_penalty(repetition_penalty)
-        beam_size = _check_beam_size(beam_size)
+        beam_size = check_beam_size(beam_size)
         check_flag("length_norm", length_norm)
-        if (
-            not isinstance(max_new_tokens, int)
-            or isinstance(max_new_tokens, bool)
-            or max_new_tokens < 1
-        ):
-            raise ValueError("max_new_tokens must be a positive integer")
+        max_new_tokens = check_positive_integer("max_new_tokens", max_new_tokens)
         return max_new_tokens, repetition_penalty, beam_size
 
     @staticmethod
