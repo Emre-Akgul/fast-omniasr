@@ -8,6 +8,7 @@ import numpy as np
 import onnxruntime as ort
 
 from .._memory import release_freed_memory
+from .shared_cache import SharedCacheBatch
 
 
 def options(threads=None):
@@ -105,6 +106,9 @@ def decoder_sessions(directory, device="cpu", threads=4):
     return prefill, step, keepalive
 
 
+SHARED_DECODER_FILENAME = "decoder_shared.onnx"
+
+
 STEP_INPUTS = ["token"] + [f"past_{kind}_{i}" for i in range(12) for kind in ("key", "value")]
 UNIFIED_INPUTS = ["context", "tokens", *STEP_INPUTS[1:]]
 
@@ -146,6 +150,7 @@ class ONNXLLMBackend:
         check_flag("low_memory", low_memory)
 
         self.closed = False
+        self.shared_cache = False
         self.directory = Path(directory)
         self.device = device
         self.threads = threads
@@ -157,7 +162,7 @@ class ONNXLLMBackend:
         self.batched = (self.graphs / "decoder_batched.onnx").is_file()
         self.unified = (self.graphs / "decoder.onnx").is_file()
         self.encoder_session = self.prefill_session = self.step_session = None
-        self.decoder = self.cache_gather = None
+        self.decoder = self.cache_gather = self.shared_decoder = None
         self.keepalive = []
         # Shrinking returns arena memory after every run; only phased sessions need it.
         self.run_options = run_options(device, self.device_index) if low_memory else None
@@ -179,7 +184,7 @@ class ONNXLLMBackend:
         """Drop every loaded session; they are re-created lazily on the next call.
         low_memory mode uses this to keep a single session resident at a time."""
         self.encoder_session = self.prefill_session = self.step_session = None
-        self.decoder = self.cache_gather = None
+        self.decoder = self.cache_gather = self.shared_decoder = None
         self.keepalive = []
         gc.collect()
 
@@ -213,7 +218,27 @@ class ONNXLLMBackend:
             gc.collect()
         return context
 
+    def enable_shared_cache(self):
+        path = self.directory / SHARED_DECODER_FILENAME
+        if not self.batched or not path.is_file():
+            raise ValueError(f"shared_cache needs decoder_batched.onnx and {path.name}")
+        self.shared_cache = True
+
+    def batch_decoder(self, capacity):
+        """Use an optional local shared-cache graph for FP32 greedy batches."""
+        if not self.shared_cache:
+            return self
+        if self.shared_decoder is None:
+            self.decoder = None
+            self.keepalive = []
+            self.shared_decoder, self.keepalive = decoder_session(
+                self.directory, SHARED_DECODER_FILENAME, "cpu", self.threads)
+        return SharedCacheBatch(self.shared_decoder, capacity)
+
     def _initialize_unified(self, *, batch_request=False):
+        if self.shared_decoder is not None:
+            self.shared_decoder = None
+            self.keepalive = []
         # BF16 rows close to a decision boundary are replayed on the original graph.
         # Drop the previous session before loading the other graph's shared weights.
         use_batched = self.batched and (batch_request or self.precision != "bf16")

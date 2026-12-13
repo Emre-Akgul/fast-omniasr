@@ -250,6 +250,23 @@ prefix, the cache after 48 forced steps used 291 MiB, down from 582 MiB, and med
 step time fell from 13.51 to 12.23 ms. See the
 [benchmark results](benchmarks/llm_300m_v2_batched_decoding.json).
 
+For an experimental in-place KV cache on CPU, generate a local companion graph
+beside the FP32 bundle's weights. Load that directory with the experimental option
+and use `transcribe_batch` for greedy decoding.
+
+```bash
+python tools/probe_llm_shared_cache.py /path/to/local/bundle --export-shared
+```
+
+```python
+with OmniASRLLM("/path/to/local/bundle", backend="onnx", shared_cache=True) as model:
+    results = model.transcribe_batch(["short.wav", "long.wav"], max_new_tokens=[32, 128])
+```
+
+The shared graph preallocates each cache for the longest requested prefix plus its
+token budget. Keep budgets close to expected output lengths to limit memory.
+[Shared-cache benchmark](benchmarks/llm_300m_v2_shared_cache_probe.json).
+
 The LLM's output is the model's own, repeats included: nothing is detected or filtered. On audio with no speech it can loop until `max_new_tokens`, which `stop_reason` reports. To discourage that, pass `repetition_penalty`, which works as in faster-whisper: `model.transcribe(audio, lang="eng_Latn", repetition_penalty=1.1)`. Values above 1 penalize tokens already generated, and the default of 1 changes nothing.
 
 Use it only where loops are the bigger problem, because it can damage real transcripts. On the test clips, 1.1 and 1.2 ended the loops on silence and hum and left a single English sentence unchanged, even said four times, but they changed the text of a two-language clip. EOS is never penalized, so wherever a repeated token only narrowly beats it, the transcript ends there: on a 30-second clip, both values dropped the second sentence, about 40% of the output. It applies to the LLM only: CTC has no generation loop.

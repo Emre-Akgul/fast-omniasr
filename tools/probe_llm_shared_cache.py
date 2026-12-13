@@ -2,9 +2,11 @@
 
 import argparse
 import json
+import os
 import statistics
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -12,7 +14,19 @@ import onnx
 import onnxruntime as ort
 from onnx import TensorProto, helper, numpy_helper
 
-from fast_omniasr.llm.onnx_backend import _decoder_options
+from fast_omniasr.llm.onnx_backend import SHARED_DECODER_FILENAME, _decoder_options
+
+
+@contextmanager
+def temporary_graph(directory):
+    # ONNX reopens the filename. Close the temporary descriptor first on Windows.
+    fd, name = tempfile.mkstemp(suffix=".onnx", dir=directory)
+    os.close(fd)
+    path = Path(name)
+    try:
+        yield path
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def export(source, output, *, right_padded=False):
@@ -170,9 +184,8 @@ def compare(directory, steps, prefix_lengths=(11, 17), *, right_padded=False, de
             raise ValueError("The CUDA probe requires right padding and an FP16 cache")
         ort.preload_dlls()
     # Keep external-data paths relative to the same weight directory.
-    with (tempfile.NamedTemporaryFile(suffix=".onnx", dir=directory) as temporary,
+    with (temporary_graph(directory) as output,
           tempfile.TemporaryDirectory(prefix="shared-cache-profile-") as profiles):
-        output = Path(temporary.name)
         export(source, output, right_padded=right_padded)
         if device == "cpu" and (directory / "decoder_weights.json").is_file():
             opts, _keepalive = _decoder_options(directory)
@@ -306,7 +319,19 @@ if __name__ == "__main__":
     parser.add_argument("--prefix-lengths", nargs=2, type=int, default=(11, 17))
     parser.add_argument("--right-padded", action="store_true")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--export-shared", action="store_true",
+                        help="Generate a local FP32 CPU decoder_shared.onnx and exit")
     args = parser.parse_args()
+    if args.export_shared:
+        source = args.directory / "decoder_batched.onnx"
+        signature = onnx.load(source, load_external_data=False).graph.input
+        if signature[2].type.tensor_type.elem_type != TensorProto.FLOAT:
+            parser.error("--export-shared requires an FP32 batched decoder")
+        with temporary_graph(args.directory) as temporary:
+            export(source, temporary, right_padded=True)
+            os.link(temporary, args.directory / SHARED_DECODER_FILENAME)
+        print(args.directory / SHARED_DECODER_FILENAME)
+        raise SystemExit(0)
     if args.steps < 1:
         parser.error("--steps must be positive")
     if min(args.prefix_lengths) < 1:

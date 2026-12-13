@@ -202,12 +202,15 @@ class OmniASRLLM:
         low_memory: bool = False,
         precision: str = "fp32",
         device_index: int | None = None,
+        shared_cache: bool = False,
     ):
         """`device_index` picks the GPU for device="cuda" (default: ONNX Runtime's GPU 0).
         `threads` (default 4) and `low_memory` apply to backend="onnx"; the TorchScript
         baseline uses PyTorch's process-wide thread setting and loads one copy, so it
         rejects both rather than silently ignoring them. `cached` selects the TorchScript
-        baseline's decoder; the ONNX backend always decodes with an explicit KV cache."""
+        baseline's decoder; the ONNX backend always decodes with an explicit KV cache.
+        `shared_cache=True` enables the experimental local shared-cache graph for
+        greedy FP32 ONNX batches on CPU."""
         self.closed = False
         self._lock = threading.Lock()
         self._language_lock = threading.Lock()
@@ -217,6 +220,9 @@ class OmniASRLLM:
         device_index = check_device_index(device_index, device)
         check_flag("low_memory", low_memory)
         check_flag("cached", cached)
+        check_flag("shared_cache", shared_cache)
+        if shared_cache and (backend, device, precision) != ("onnx", "cpu", "fp32"):
+            raise ValueError("shared_cache requires the FP32 ONNX backend on CPU")
         if backend == "onnx":
             threads = resolve_threads(threads)
         else:
@@ -257,6 +263,8 @@ class OmniASRLLM:
 
             self.onnx = ONNXLLMBackend(directory, device, threads, low_memory, precision,
                                        device_index)
+            if shared_cache:
+                self.onnx.enable_shared_cache()
             self.device = device
             self.cached = True
             return
@@ -502,9 +510,10 @@ class OmniASRLLM:
         generated = [[] for _ in rows]
         reasons = ["max_new_tokens" if b == m else "context_limit" for b, m in zip(budgets, limits)]
         replay = []
+        decoder = self.onnx.batch_decoder(np.max(lengths + budgets))
         cache, past = None, 0
         while rows:
-            logits, cache = self.onnx.run_batch(batch, tokens, cache, padding, past)
+            logits, cache = decoder.run_batch(batch, tokens, cache, padding, past)
             if not np.isfinite(logits).all():
                 raise RuntimeError("Decoder produced non-finite logits")
             past += batch.shape[1] + 1
@@ -525,7 +534,7 @@ class OmniASRLLM:
             if not active:
                 break
             if len(active) < len(rows):
-                cache = self.onnx.select_cache_rows(cache, active)
+                cache = decoder.select_cache_rows(cache, active)
                 padding = padding[active]
                 rows = [rows[slot] for slot in active]
             batch = np.empty((len(rows), 0, batch.shape[2]), dtype=np.float32)
