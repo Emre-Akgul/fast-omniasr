@@ -11,6 +11,7 @@ import numpy as np
 
 from ..audio import DEFAULT_CHUNK_LENGTH, load_audio, prepare_chunks, prepare_transcription_audio
 from ..options import (
+    check_batch_size,
     check_beam_size,
     check_device,
     check_device_index,
@@ -451,14 +452,17 @@ class OmniASRLLM:
                             beam_size, length_norm)
 
     def transcribe_batch(self, audios, *, sample_rate=16000, max_new_tokens=512,
-                         lang=None, convert_audio=False, repetition_penalty=1):
+                         lang=None, convert_audio=False, repetition_penalty=1, batch_size=None):
         """Greedy-decode clips in input order with a shared or per-clip token budget.
 
         Updated ONNX bundles batch the decoder across unequal audio lengths.
-        Legacy bundles and Torch models process the clips sequentially.
+        An optional batch_size limits the number of decoder rows, grouping clips
+        of similar duration. Legacy bundles and Torch models process clips sequentially.
         """
         if self.closed:
             raise RuntimeError("This OmniASRLLM model is closed")
+        if batch_size is not None:
+            batch_size = check_batch_size(batch_size)
         check_flag("convert_audio", convert_audio)
         penalty = _check_repetition_penalty(repetition_penalty)
         if isinstance(audios, (str, Path, np.ndarray)):
@@ -496,13 +500,23 @@ class OmniASRLLM:
         with self._ensure_lock("_lock"):
             if self.closed:
                 raise RuntimeError("This OmniASRLLM model is closed")
-            contexts = []
-            for audio in waveforms:
-                ctx = self.onnx.encode(audio)
-                if language is not None:
-                    ctx[:, -1] = language
-                contexts.append(ctx[0])
-            return self._decode_batch(contexts, limits, penalty)
+            indices = list(range(len(waveforms)))
+            if batch_size is not None and batch_size < len(indices):
+                indices.sort(key=lambda i: waveforms[i].shape[1])
+            group_size = batch_size or len(indices)
+            results = [None] * len(indices)
+            for start in range(0, len(indices), group_size):
+                group = indices[start:start + group_size]
+                contexts = []
+                for index in group:
+                    ctx = self.onnx.encode(waveforms[index])
+                    if language is not None:
+                        ctx[:, -1] = language
+                    contexts.append(ctx[0])
+                decoded = self._decode_batch(contexts, [limits[i] for i in group], penalty)
+                for index, result in zip(group, decoded, strict=True):
+                    results[index] = result
+            return results
 
     def _decode_batch(self, contexts, limits, penalty):
         lengths = np.array([len(ctx) for ctx in contexts])

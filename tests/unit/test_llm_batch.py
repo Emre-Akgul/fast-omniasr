@@ -97,3 +97,22 @@ def test_bf16_tie_replays_only_the_uncertain_row_from_its_unpadded_context():
     results = model._decode_batch(contexts, [1, 4], 1)
     assert calls == [((1, 1, 1), 1, 1)]
     assert [r.token_ids for r in results] == [[1], []]
+
+
+def test_batch_size_groups_similar_lengths_and_restores_order():
+    model = object.__new__(OmniASRLLM)
+    model.closed = False
+    model.backend = "onnx"
+    model.onnx = SimpleNamespace(batched=True, encode=lambda audio: np.ones((1, audio.size, 1)))
+    groups = []
+
+    def decode(contexts, limits, penalty):
+        groups.append([len(context) for context in contexts])
+        return limits
+
+    model._decode_batch = decode
+    with pytest.warns(UserWarning):
+        results = model.transcribe_batch([np.zeros(n) for n in [800, 410, 900, 400, 700]],
+                                        max_new_tokens=[1, 2, 3, 4, 5], batch_size=2)
+    assert groups == [[400, 410], [700, 800], [900]]
+    assert results == [1, 2, 3, 4, 5]

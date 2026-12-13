@@ -1,0 +1,58 @@
+{
+  "model": "EmreAkgul/omniASR-LLM-300M-v2-ONNX",
+  "revision": "733a90f4b083ddc45a80235fba9491897e51f292",
+  "backend": "onnx",
+  "device": "cpu",
+  "threads": 4,
+  "python": "3.10.12",
+  "onnxruntime": "1.23.2",
+  "language_conditioning": "eng_Latn",
+  "precision": "fp32",
+  "clips": [
+    "ckb_iq_10408759303206727468.flac",
+    "en_us_10233995782544396174.flac",
+    "tr_tr_10147164563742619338.flac"
+  ],
+  "limits": [
+    16,
+    32,
+    24
+  ],
+  "serial_seconds": 20.336580564000087,
+  "serial_clips_per_second": 0.1475174250931159,
+  "batch_measurements": [
+    {
+      "batch_size": 1,
+      "seconds": 20.095012995999923,
+      "clips_per_second": 0.14929077182468978,
+      "token_and_stop_parity": [
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "batch_size": 2,
+      "seconds": 20.996961015000124,
+      "clips_per_second": 0.14287781921663878,
+      "token_and_stop_parity": [
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "batch_size": 3,
+      "seconds": 20.0394096,
+      "clips_per_second": 0.1497050092733271,
+      "token_and_stop_parity": [
+        true,
+        true,
+        true
+      ]
+    }
+  ],
+  "repeats": 3,
+  "original_cache": [],
+  "batched_decoder_cache": []
+}
