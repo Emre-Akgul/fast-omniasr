@@ -4,13 +4,22 @@ import json
 import math
 import numbers
 import threading
-from dataclasses import dataclass
+import warnings
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
 
-from ..audio import DEFAULT_CHUNK_LENGTH, load_audio, prepare_chunks, prepare_transcription_audio
+from ..audio import (
+    DEFAULT_CHUNK_LENGTH,
+    AudioSource,
+    is_audio_source,
+    load_audio,
+    prepare_chunks,
+    prepare_transcription_audio,
+)
 from ..options import (
+    DEFAULT_BATCH_SIZE,
     check_batch_size,
     check_beam_size,
     check_device,
@@ -20,7 +29,9 @@ from ..options import (
     resolve_threads,
 )
 from ..precision import check_precision
+from ..results import TranscriptionChunkResult, TranscriptionResult
 from ..tokenizer import Tokenizer
+from .safeguards import DecodingSafeguards, banned_tokens
 
 # Every value LLMTranscription.stop_reason can take: "eos" means the transcript is
 # complete; the other two mean generation was cut off.
@@ -69,6 +80,42 @@ def _next_token(logits, generated, penalty) -> int:
     return int(_penalized_scores(logits, generated, penalty).argmax())
 
 
+def _guarded_token(logits, generated, penalty, size, eos, fired):
+    token = _next_token(logits, generated, penalty)
+    if not size:
+        return token
+    banned = banned_tokens(generated, size, eos)
+    if token not in banned:
+        return token
+    fired.add("no_repeat_ngram")
+    scores = _penalized_scores(logits, generated, penalty)
+    scores[banned] = -np.inf
+    return int(scores.argmax())
+
+
+def _decode_options(confidence, safeguards):
+    if safeguards is not None and not isinstance(safeguards, DecodingSafeguards):
+        raise TypeError("safeguards must be a DecodingSafeguards instance")
+    options = {}
+    if confidence or (safeguards is not None and safeguards.avg_logprob_threshold is not None):
+        options["confidence"] = True
+    if safeguards is not None:
+        options["safeguards"] = safeguards
+    return options
+
+
+def _assess(result, safeguards, retry):
+    if safeguards is None:
+        return result
+    failures = safeguards.failures(result)
+    fired = (*result.safeguards_triggered, *failures)
+    if failures and retry is not None and safeguards.fallback_beam_size is not None:
+        result = retry(safeguards.fallback_beam_size)
+        fired = (*fired, *result.safeguards_triggered, *safeguards.failures(result))
+        return replace(result, safeguards_triggered=tuple(dict.fromkeys(fired)), fallback_used=True)
+    return replace(result, safeguards_triggered=fired)
+
+
 def _bf16_near_tie(logits, generated, penalty):
     """Two bf16 ulps around the winning score, checked after repetition scoring."""
     values = (_penalized_scores(logits, generated, penalty) if generated and penalty != 1
@@ -93,7 +140,8 @@ def _log_probs(logits, generated, penalty) -> np.ndarray:
     return values - np.log(np.exp(values).sum())
 
 
-def _beam_search(logits, state, advance, *, budget, beam_size, eos, penalty, length_norm):
+def _beam_search(logits, state, advance, *, budget, beam_size, eos, penalty, length_norm,
+                 confidence=False, ngram_size=0, fired=None):
     """Upstream's beam search (omnilingual_asr Wav2Vec2LlamaBeamSearchSeq2SeqGenerator) on
     batch-one graphs. Each step, every live hypothesis is extended by its log-probabilities
     and the best `beam_size` candidates overall survive. A hypothesis that emits EOS keeps
@@ -105,38 +153,48 @@ def _beam_search(logits, state, advance, *, budget, beam_size, eos, penalty, len
     `logits` and `state` come from the prefill; `advance(state, tokens)` runs the decoder
     on a hypothesis's latest token and returns its next logits and state. States are never
     modified, so hypotheses that share a parent share its state (its K/V cache).
-    Returns (tokens, ended_at_eos)."""
-    # Each hypothesis: [tokens, score, next-token logits, decoder state, ended].
-    beams = [[[], 0.0, logits, state, False]]
+    Returns (tokens, ended_at_eos, token_logprobs)."""
+    # Each hypothesis carries tokens, score, next logits, cache, EOS state and logprobs.
+    beams = [[[], 0.0, logits, state, False, ()]]
     for step in range(budget):
         candidates = []
-        for rank, (tokens, score, scores, _, ended) in enumerate(beams):
+        for rank, (tokens, score, scores, _, ended, _) in enumerate(beams):
             if ended:
-                candidates.append((score, rank, eos))
+                candidates.append((score, rank, eos, 0.0))
                 continue
-            totals = _log_probs(scores, tokens, penalty)
-            totals = (score * step + totals) / (step + 1) if length_norm else score + totals
+            logprobs = _log_probs(scores, tokens, penalty)
+            totals = (score * step + logprobs) / (step + 1) if length_norm else score + logprobs
+            if ngram_size:
+                banned = banned_tokens(tokens, ngram_size, eos)
+                if banned:
+                    if set(banned).intersection(np.argsort(-totals, kind="stable")[:beam_size]):
+                        fired.add("no_repeat_ngram")
+                    totals[banned] = -np.inf
             best = np.argsort(-totals, kind="stable")[:beam_size]
-            candidates.extend((float(totals[token]), rank, int(token)) for token in best)
+            candidates.extend((float(totals[token]), rank, int(token),
+                               float(logprobs[token]) if confidence else 0.0)
+                              for token in best if not ngram_size or np.isfinite(totals[token]))
         # Stable sort: ties go to the earlier hypothesis, then the lower token id.
         candidates.sort(key=lambda candidate: -candidate[0])
         survivors = []
-        for score, rank, token in candidates[:beam_size]:
-            tokens, _, _, state, ended = beams[rank]
+        for score, rank, token, selected_logprob in candidates[:beam_size]:
+            tokens, _, _, state, ended, logprobs = beams[rank]
             if ended:
                 survivors.append(beams[rank])
             elif token == eos:
-                survivors.append([tokens, score, None, None, True])
+                survivors.append([tokens, score, None, None, True, logprobs])
             else:
                 tokens = [*tokens, token]
                 scores = None
                 if step + 1 < budget:
                     scores, state = advance(state, tokens)
-                survivors.append([tokens, score, scores, state, False])
+                if confidence:
+                    logprobs = (*logprobs, selected_logprob)
+                survivors.append([tokens, score, scores, state, False, logprobs])
         beams = survivors
         if all(beam[4] for beam in beams):
             break
-    return beams[0][0], beams[0][4]
+    return beams[0][0], beams[0][4], beams[0][5]
 
 
 def list_languages(repo_id: str, *, revision: str | None = None,
@@ -158,20 +216,28 @@ def list_languages(repo_id: str, *, revision: str | None = None,
 
 
 @dataclass(frozen=True)
-class LLMTranscriptionChunk:
+class LLMTranscriptionChunk(TranscriptionChunkResult):
     start: float  # seconds into the recording
     end: float
     text: str
     token_ids: list[int]
     stop_reason: str  # one of STOP_REASONS
+    token_logprobs: tuple[float, ...] = ()
+    avg_logprob: float | None = None
+    safeguards_triggered: tuple[str, ...] = ()
+    fallback_used: bool = False
 
 
 @dataclass(frozen=True)
-class LLMTranscription:
+class LLMTranscription(TranscriptionResult):
     text: str
     token_ids: list[int]
     stop_reason: str  # one of STOP_REASONS
     chunks: tuple[LLMTranscriptionChunk, ...] = ()  # set by transcribe_long
+    token_logprobs: tuple[float, ...] = ()
+    avg_logprob: float | None = None
+    safeguards_triggered: tuple[str, ...] = ()
+    fallback_used: bool = False
 
 
 class OmniASRLLM:
@@ -423,20 +489,22 @@ class OmniASRLLM:
 
     def transcribe(
         self,
-        audio: str | Path | np.ndarray,
+        audio: AudioSource | np.ndarray,
         *,
         sample_rate: int = 16000,
         max_new_tokens: int = 512,
         lang: str | None = None,
-        convert_audio: bool = False,
+        convert_audio: bool = True,
         repetition_penalty: float = 1,
         beam_size: int = 1,
         length_norm: bool = False,
+        confidence: bool = False,
+        safeguards: DecodingSafeguards | None = None,
     ) -> LLMTranscription:
         """Greedy-decode one clip. `lang` conditions on an upstream language code
         (e.g. "eng_Latn"); without it the model's learned no-language row is used.
-        `convert_audio=True` downmixes and resamples audio that isn't mono 16 kHz (the
-        `resample` extra); by default it is rejected. `repetition_penalty` above 1
+        Audio is downmixed and resampled to 16 kHz by default (the `resample` extra).
+        Set `convert_audio=False` to require mono 16 kHz input. `repetition_penalty` above 1
         discourages tokens already generated, as in faster-whisper; 1 leaves the model's
         output untouched. It can end loops on audio with no speech, but it can also end a
         transcript early, because a penalized token can lose to EOS, which is never
@@ -447,34 +515,43 @@ class OmniASRLLM:
         their mean token log-probability, as upstream's `length_norm` option does. Each step
         runs the decoder once per live beam: decoding is up to `beam_size` times slower and
         holds up to `beam_size` K/V caches."""
+        check_flag("confidence", confidence)
+        decode_options = _decode_options(confidence, safeguards)
         max_new_tokens, repetition_penalty, beam_size = self._check_request(
             max_new_tokens, repetition_penalty, beam_size, length_norm)
         waveform = (
             load_audio(audio, convert_audio=convert_audio)
-            if isinstance(audio, (str, Path))
+            if is_audio_source(audio)
             else prepare_transcription_audio(audio, sample_rate, convert_audio=convert_audio)
         )
         if waveform.shape[1] > 30 * 16000:
             raise ValueError("This runtime supports clips of at most 30 seconds")
         self._warn_without_language(lang)
         return self._decode(waveform, max_new_tokens, self._language(lang), repetition_penalty,
-                            beam_size, length_norm)
+                            beam_size, length_norm, **decode_options)
 
-    def transcribe_batch(self, audios, *, sample_rate=16000, max_new_tokens=512,
-                         lang=None, convert_audio=False, repetition_penalty=1, batch_size=None):
+    def transcribe_batch(self, audios, sample_rate=16000, *, max_new_tokens=512,
+                         lang=None, convert_audio=True, repetition_penalty=1,
+                         batch_size=DEFAULT_BATCH_SIZE, confidence=False,
+                         safeguards: DecodingSafeguards | None = None):
         """Greedy-decode clips in input order with a shared or per-clip token budget.
 
         Updated ONNX bundles batch the decoder across unequal audio lengths.
-        An optional batch_size limits the number of decoder rows, grouping clips
+        The batch_size limits the number of decoder rows (four by default), grouping clips
         of similar duration. BF16, legacy bundles and Torch models process clips sequentially.
         """
         if self.closed:
             raise RuntimeError("This OmniASRLLM model is closed")
-        if batch_size is not None:
+        if batch_size is None:
+            warnings.warn("batch_size=None is deprecated. Pass an explicit batch size.",
+                          DeprecationWarning, stacklevel=2)
+        else:
             batch_size = check_batch_size(batch_size)
         check_flag("convert_audio", convert_audio)
+        check_flag("confidence", confidence)
+        decode_options = _decode_options(confidence, safeguards)
         penalty = _check_repetition_penalty(repetition_penalty)
-        if isinstance(audios, (str, Path, np.ndarray)):
+        if is_audio_source(audios) or isinstance(audios, np.ndarray):
             raise TypeError("Expected an iterable of clips. Wrap a single path or waveform in a list.")
         clips = list(audios)
         if isinstance(max_new_tokens, np.ndarray):
@@ -493,7 +570,7 @@ class OmniASRLLM:
         for index, clip in enumerate(clips):
             try:
                 audio = (load_audio(clip, convert_audio=convert_audio)
-                         if isinstance(clip, (str, Path))
+                         if is_audio_source(clip)
                          else prepare_transcription_audio(clip, sample_rate, convert_audio=convert_audio))
                 if audio.shape[1] > 30 * 16000:
                     raise ValueError("This runtime supports clips of at most 30 seconds")
@@ -503,14 +580,15 @@ class OmniASRLLM:
         if not waveforms:
             return []
         self._warn_without_language(lang)
-        return self._decode_many(waveforms, limits, language, penalty, batch_size)
+        return self._decode_many(waveforms, limits, language, penalty, batch_size, **decode_options)
 
     def _decode_many(self, waveforms, limits, language, penalty, batch_size, *,
-                     beam_size=1, length_norm=False, serial=False):
+                     beam_size=1, length_norm=False, serial=False, confidence=False, safeguards=None):
+        decode_options = _decode_options(confidence, safeguards)
         if not waveforms:
             return []
         if serial or beam_size > 1 or not self._use_batched_decoder():
-            return [self._decode(audio, limit, language, penalty, beam_size, length_norm)
+            return [self._decode(audio, limit, language, penalty, beam_size, length_norm, **decode_options)
                     for audio, limit in zip(waveforms, limits, strict=True)]
         with self._ensure_lock("_lock"):
             if self.closed:
@@ -528,7 +606,7 @@ class OmniASRLLM:
                     if language is not None:
                         ctx[:, -1] = language
                     contexts.append(ctx[0])
-                decoded = self._decode_batch(contexts, [limits[i] for i in group], penalty)
+                decoded = self._decode_batch(contexts, [limits[i] for i in group], penalty, **decode_options)
                 for index, result in zip(group, decoded, strict=True):
                     results[index] = result
             return results
@@ -536,7 +614,7 @@ class OmniASRLLM:
     def _use_batched_decoder(self) -> bool:
         return self.backend == "onnx" and self.onnx.batched and self.onnx.precision != "bf16"
 
-    def _decode_batch(self, contexts, limits, penalty):
+    def _decode_batch(self, contexts, limits, penalty, *, confidence=False, safeguards=None):
         lengths = np.array([len(ctx) for ctx in contexts])
         budgets = np.minimum(limits, self.config["max_seq_len"] - lengths - 3)
         if np.any(budgets < 1):
@@ -549,6 +627,9 @@ class OmniASRLLM:
         padding = width - lengths
         tokens = np.full((len(rows), 1), self.config["bos_idx"], dtype=np.int64)
         generated = [[] for _ in rows]
+        ngram_size = safeguards.no_repeat_ngram_size if safeguards is not None else 0
+        fired = [set() for _ in rows] if ngram_size else None
+        logprobs = [[] for _ in rows] if confidence else None
         reasons = ["max_new_tokens" if b == m else "context_limit" for b, m in zip(budgets, limits)]
         replay = []
         decoder = self.onnx.batch_decoder(np.max(lengths + budgets))
@@ -564,10 +645,14 @@ class OmniASRLLM:
                         logits[slot], generated[row], penalty):
                     replay.append(row)
                     continue
-                token = _next_token(logits[slot:slot + 1], generated[row], penalty)
+                token = (_guarded_token(logits[slot:slot + 1], generated[row], penalty,
+                                        ngram_size, self.config["eos_idx"], fired[row])
+                         if fired is not None else _next_token(logits[slot:slot + 1], generated[row], penalty))
                 if token == self.config["eos_idx"]:
                     reasons[row] = "eos"
                     continue
+                if logprobs is not None:
+                    logprobs[row].append(float(_log_probs(logits[slot], generated[row], penalty)[token]))
                 generated[row].append(token)
                 if len(generated[row]) < budgets[row]:
                     active.append(slot)
@@ -581,11 +666,29 @@ class OmniASRLLM:
             batch = np.empty((len(rows), 0, batch.shape[2]), dtype=np.float32)
             tokens = np.asarray(next_tokens, dtype=np.int64)[:, None]
         del cache
-        results = [LLMTranscription(self.tokenizer.decode(ids), ids, reason)
-                   for ids, reason in zip(generated, reasons)]
+        results = [self._result(ids, reason, logprobs[row] if logprobs is not None else ())
+                   for row, (ids, reason) in enumerate(zip(generated, reasons, strict=True))]
+        decode_options = _decode_options(confidence, safeguards)
         for row in replay:
-            results[row] = self._decode_onnx_context(contexts[row][None], limits[row], penalty)
+            results[row] = self._decode_onnx_context(
+                contexts[row][None], limits[row], penalty, **decode_options)
+        if safeguards is not None:
+            for row, result in enumerate(results):
+                if fired is not None and fired[row]:
+                    result = replace(result, safeguards_triggered=tuple(fired[row]))
+
+                def retry(beam_size, row=row):
+                    return self._decode_onnx_context(contexts[row][None], limits[row], penalty,
+                                                     beam_size=beam_size, **decode_options)
+
+                results[row] = _assess(result, safeguards, retry)
         return results
+
+    def _result(self, ids, reason, logprobs=(), fired=()):
+        return LLMTranscription(self.tokenizer.decode(ids), ids, reason,
+                                token_logprobs=tuple(logprobs),
+                                avg_logprob=sum(logprobs) / len(logprobs) if logprobs else None,
+                                safeguards_triggered=tuple(fired))
 
     def _check_request(self, max_new_tokens, repetition_penalty, beam_size=1,
                        length_norm=False):
@@ -612,27 +715,38 @@ class OmniASRLLM:
         return None if lang is None else self.language_embedding(lang)
 
     def _decode(self, waveform, max_new_tokens, language, repetition_penalty, beam_size=1,
-                length_norm=False):
+                length_norm=False, *, confidence=False, safeguards=None):
         with self._ensure_lock("_lock"):  # one request at a time per instance
             if getattr(self, "closed", False):
                 raise RuntimeError("This OmniASRLLM model is closed")
             transcribe = (self._transcribe_onnx if getattr(self, "backend", "torch") == "onnx"
                           else self._transcribe_torch)
-            return transcribe(waveform, max_new_tokens, language, repetition_penalty,
-                              beam_size=beam_size, length_norm=length_norm)
+            if safeguards is None:
+                return transcribe(waveform, max_new_tokens, language, repetition_penalty,
+                                  beam_size=beam_size, length_norm=length_norm,
+                                  **({"confidence": True} if confidence else {}))
+            decode_options = _decode_options(confidence, safeguards)
+
+            def run(size):
+                return transcribe(waveform, max_new_tokens, language, repetition_penalty,
+                                  beam_size=size, length_norm=length_norm, **decode_options)
+
+            return _assess(run(beam_size), safeguards, run if beam_size == 1 else None)
 
     def transcribe_long(
         self,
-        audio: str | Path | np.ndarray,
+        audio: AudioSource | np.ndarray,
         *,
         sample_rate: int = 16000,
         chunk_length: float = DEFAULT_CHUNK_LENGTH,
         max_new_tokens: int = 512,
         lang: str | None = None,
-        convert_audio: bool = False,
+        convert_audio: bool = True,
         repetition_penalty: float = 1,
         beam_size: int = 1,
         length_norm: bool = False,
+        confidence: bool = False,
+        safeguards: DecodingSafeguards | None = None,
         vad_filter: bool = False,
         vad_options=None,
         batch_size: int = 1,
@@ -654,6 +768,8 @@ class OmniASRLLM:
         `batch_size` limits the number of chunks decoded together. Supported ONNX
         bundles batch greedy decoding. Beam search, BF16, Torch and older bundles
         process chunks sequentially."""
+        check_flag("confidence", confidence)
+        decode_options = _decode_options(confidence, safeguards)
         max_new_tokens, repetition_penalty, beam_size = self._check_request(
             max_new_tokens, repetition_penalty, beam_size, length_norm)
         batch_size = check_batch_size(batch_size)
@@ -665,21 +781,25 @@ class OmniASRLLM:
         decoded = self._decode_many(
             [chunk.audio for chunk in chunks], [max_new_tokens] * len(chunks), language,
             repetition_penalty, batch_size, beam_size=beam_size, length_norm=length_norm,
-            serial=batch_size == 1,
+            serial=batch_size == 1, **decode_options,
         )
         results = [LLMTranscriptionChunk(chunk.start, chunk.end, result.text, result.token_ids,
-                                         result.stop_reason)
+                                         result.stop_reason, result.token_logprobs, result.avg_logprob,
+                                         result.safeguards_triggered, result.fallback_used)
                    for chunk, result in zip(chunks, decoded, strict=True)]
         reasons = [chunk.stop_reason for chunk in results if chunk.stop_reason != "eos"]
+        logprobs = tuple(score for chunk in results for score in chunk.token_logprobs)
         return LLMTranscription(
             " ".join(text for chunk in results if (text := chunk.text.strip())),
             [token for chunk in results for token in chunk.token_ids],
             reasons[0] if reasons else "eos",
-            tuple(results),
+            tuple(results), logprobs, sum(logprobs) / len(logprobs) if logprobs else None,
+            tuple(dict.fromkeys(check for chunk in results for check in chunk.safeguards_triggered)),
+            any(chunk.fallback_used for chunk in results),
         )
 
     def _transcribe_torch(self, waveform, max_new_tokens, language=None, repetition_penalty=1,
-                          *, beam_size=1, length_norm=False):
+                          *, beam_size=1, length_norm=False, confidence=False, safeguards=None):
         import torch
 
         with torch.inference_mode():
@@ -689,17 +809,19 @@ class OmniASRLLM:
                 row = torch.from_numpy(language).to(context)
                 context = torch.cat([context[:, :-1], row[None, None]], dim=1)
             tokens = [self.config["bos_idx"]]
-            generated = []
+            generated, logprobs = [], []
+            ngram_size = safeguards.no_repeat_ngram_size if safeguards is not None else 0
+            fired = set()
             # Upstream stops at absolute position max_generation_length - 4.
             budget = min(max_new_tokens, self.config["max_seq_len"] - context.shape[1] - 3)
             if budget < 1:
                 raise ValueError("Audio prefix exceeds decoder context capacity")
             reason = "max_new_tokens" if budget == max_new_tokens else "context_limit"
             if beam_size > 1:
-                generated, ended = self._beam_search_torch(
-                    context, budget, beam_size, repetition_penalty, length_norm)
-                return LLMTranscription(self.tokenizer.decode(generated), generated,
-                                        "eos" if ended else reason)
+                generated, ended, logprobs = self._beam_search_torch(
+                    context, budget, beam_size, repetition_penalty, length_norm, confidence,
+                    ngram_size, fired)
+                return self._result(generated, "eos" if ended else reason, logprobs, fired)
             cache = None
             for _ in range(budget):
                 if getattr(self, "cached", False):
@@ -713,15 +835,20 @@ class OmniASRLLM:
                     logits = self.decoder(context, ids)
                 if not torch.isfinite(logits).all():
                     raise RuntimeError("Decoder produced non-finite logits")
-                token = _next_token(logits, generated, repetition_penalty)
+                token = (_guarded_token(logits, generated, repetition_penalty, ngram_size,
+                                        self.config["eos_idx"], fired)
+                         if ngram_size else _next_token(logits, generated, repetition_penalty))
                 if token == self.config["eos_idx"]:
                     reason = "eos"
                     break
+                if confidence:
+                    logprobs.append(float(_log_probs(logits, generated, repetition_penalty)[token]))
                 generated.append(token)
                 tokens.append(token)
-        return LLMTranscription(self.tokenizer.decode(generated), generated, reason)
+        return self._result(generated, reason, logprobs, fired)
 
-    def _beam_search_torch(self, context, budget, beam_size, repetition_penalty, length_norm):
+    def _beam_search_torch(self, context, budget, beam_size, repetition_penalty, length_norm,
+                           confidence, ngram_size=0, fired=None):
         import torch
 
         def ids(tokens):
@@ -741,44 +868,53 @@ class OmniASRLLM:
 
         return _beam_search(logits, state, advance, budget=budget, beam_size=beam_size,
                             eos=self.config["eos_idx"], penalty=repetition_penalty,
-                            length_norm=length_norm)
+                            length_norm=length_norm, confidence=confidence,
+                            ngram_size=ngram_size, fired=fired)
 
     def _transcribe_onnx(self, waveform, max_new_tokens, language=None, repetition_penalty=1,
-                         *, beam_size=1, length_norm=False):
+                         *, beam_size=1, length_norm=False, confidence=False, safeguards=None):
         context = self.onnx.encode(waveform)
         if language is not None:
             context = np.array(context, copy=True)
             context[:, -1] = language
         return self._decode_onnx_context(context, max_new_tokens, repetition_penalty,
-                                         beam_size=beam_size, length_norm=length_norm)
+                                         beam_size=beam_size, length_norm=length_norm,
+                                         confidence=confidence,
+                                         **({"safeguards": safeguards} if safeguards is not None else {}))
 
     def _decode_onnx_context(self, context, max_new_tokens, repetition_penalty, *,
-                             beam_size=1, length_norm=False):
+                             beam_size=1, length_norm=False, confidence=False, safeguards=None):
         budget = min(max_new_tokens, self.config["max_seq_len"] - context.shape[1] - 3)
         if budget < 1:
             raise ValueError("Audio prefix exceeds decoder context capacity")
         reason = "max_new_tokens" if budget == max_new_tokens else "context_limit"
         token = np.array([[self.config["bos_idx"]]], dtype=np.int64)
         logits, cache = self.onnx.prefill(context, token)
+        ngram_size = safeguards.no_repeat_ngram_size if safeguards is not None else 0
+        fired = set()
         if beam_size > 1:
             def advance(cache, tokens):
                 return self.onnx.decode_step(np.array([tokens[-1:]], dtype=np.int64), cache)
 
-            generated, ended = _beam_search(
+            generated, ended, logprobs = _beam_search(
                 logits, cache, advance, budget=budget, beam_size=beam_size,
-                eos=self.config["eos_idx"], penalty=repetition_penalty, length_norm=length_norm)
-            return LLMTranscription(self.tokenizer.decode(generated), generated,
-                                    "eos" if ended else reason)
-        generated = []
+                eos=self.config["eos_idx"], penalty=repetition_penalty, length_norm=length_norm,
+                confidence=confidence, ngram_size=ngram_size, fired=fired)
+            return self._result(generated, "eos" if ended else reason, logprobs, fired)
+        generated, logprobs = [], []
         for index in range(budget):
             if not np.isfinite(logits).all():
                 raise RuntimeError("Decoder produced non-finite logits")
-            next_token = _next_token(logits, generated, repetition_penalty)
+            next_token = (_guarded_token(logits, generated, repetition_penalty, ngram_size,
+                                         self.config["eos_idx"], fired)
+                          if ngram_size else _next_token(logits, generated, repetition_penalty))
             if next_token == self.config["eos_idx"]:
                 reason = "eos"
                 break
+            if confidence:
+                logprobs.append(float(_log_probs(logits, generated, repetition_penalty)[next_token]))
             generated.append(next_token)
             if index + 1 < budget:
                 token = np.array([[next_token]], dtype=np.int64)
                 logits, cache = self.onnx.decode_step(token, cache)
-        return LLMTranscription(self.tokenizer.decode(generated), generated, reason)
+        return self._result(generated, reason, logprobs, fired)
