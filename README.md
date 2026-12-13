@@ -259,6 +259,16 @@ limits of one, two and three decoder rows produced 0.149, 0.143 and 0.150
 clips per second. All tokens and stop reasons matched serial decoding.
 [Batch-size benchmark](benchmarks/llm_300m_v2_batch_sizes.json).
 
+The CLI accepts `--batch-size` for multiple input clips or long-form chunks.
+Use `--output-format srt` or `--output-format vtt` for subtitles. Subtitles use
+chunk times, with word bounds when CTC word timestamps are enabled. For multiple
+subtitle inputs, `--output-dir` writes a separate file for each recording.
+
+```bash
+fast-omniasr transcribe first.wav second.wav --model REPO --kind llm --lang eng_Latn \
+  --batch-size 4 --output-format vtt --output-dir subtitles
+```
+
 For long recordings, set `model.transcribe_long(audio, batch_size=4)` to decode
 up to four prepared chunks together with a supported ONNX model. Greedy batching
 preserves chunk order and times. The default is one chunk at a time.

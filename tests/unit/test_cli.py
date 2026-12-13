@@ -383,3 +383,61 @@ def test_a_closed_pipe_is_not_an_error(ctc, monkeypatch):
     monkeypatch.setattr("fast_omniasr.cli.os.dup2", lambda *args: None)
     monkeypatch.setattr("sys.stdout.fileno", lambda: 1, raising=False)
     assert run("transcribe", "a.wav", "--model", "m") == 0
+
+
+@pytest.mark.parametrize("kind", ["ctc", "llm"])
+def test_cli_batch_matches_serial(kind, ctc, llm, capsys):
+    model = ctc if kind == "ctc" else llm
+    batches = []
+
+    def transcribe_batch(paths, *, batch_size, **options):
+        batches.append((paths, batch_size))
+        return [model.transcribe(path, **options) for path in paths]
+
+    model.transcribe_batch = transcribe_batch
+    argv = ["transcribe", "a.wav", "b.wav", "c.wav", "--kind", kind, "--model", "m", "--json"]
+    assert run(*argv) == 0
+    expected = lines(capsys)
+    assert run(*argv, "--batch-size", "2") == 0
+    assert lines(capsys) == expected
+    assert batches == [(["a.wav", "b.wav"], 2)]
+
+
+@pytest.mark.parametrize("kind", ["ctc", "llm"])
+@pytest.mark.parametrize(("fmt", "sep"), [("srt", ","), ("vtt", ".")])
+def test_cli_writes_chunk_subtitles(kind, fmt, sep, ctc, llm, tmp_path):
+    from fast_omniasr.llm.runtime import LLMTranscriptionChunk
+    from fast_omniasr.model import TranscriptionChunk
+
+    model = ctc if kind == "ctc" else llm
+    calls = []
+
+    def transcribe_long(path, **options):
+        calls.append(options)
+        if kind == "ctc":
+            chunk = TranscriptionChunk(0, 2, "hello", (1,), (Word(0.125, 1.75, "hello"),))
+            return Transcription("hello", (1,), (), (chunk,))
+        chunk = LLMTranscriptionChunk(0.125, 1.75, "hello", [1], "eos")
+        return LLMTranscription("hello", [1], "eos", (chunk,))
+
+    model.transcribe_long = transcribe_long
+    assert run("transcribe", "one/a.wav", "two/a.flac", "--model", "m", "--kind", kind,
+               "--output-format", fmt, "--output-dir", str(tmp_path), "--batch-size", "3") == 0
+    expected = ("1\n" if fmt == "srt" else "WEBVTT\n\n")
+    expected += f"00:00:00{sep}125 --> 00:00:01{sep}750\nhello\n\n"
+    assert (tmp_path / f"a.{fmt}").read_text() == expected
+    assert (tmp_path / f"a-2.{fmt}").read_text() == expected
+    assert [options["batch_size"] for options in calls] == [3, 3]
+
+
+def test_cli_subtitles_multiple_inputs_require_output_dir(capsys):
+    assert run("transcribe", "a.wav", "b.wav", "--model", "m", "--output-format", "srt") == 1
+    assert "--output-dir" in capsys.readouterr().err
+
+
+def test_cli_batch_isolates_file_errors(ctc, capsys):
+    ctc.transcribe_batch = lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("bad batch"))
+    code = run("transcribe", "missing.wav", "b.wav", "--model", "m", "--batch-size", "2", "--json")
+    assert code == 1
+    failed, valid = lines(capsys)
+    assert failed["path"] == "missing.wav" and valid["text"] == "text of b.wav"
