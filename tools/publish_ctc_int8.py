@@ -68,9 +68,22 @@ def model_card(card, report):
         "## CPU INT8", "",
         'Load the dynamic INT8 graph with `OmniASR.from_pretrained(repo_id, precision="int8")`.',
         f"See the [CPU parity report]({REPORT_PATH}) for model hashes, quality and timing.", "",
+    ]
+    if results["int8-dynamic"].get("quantization_scope") == "encoder-ffn":
+        lines.extend([
+            "The feed-forward layers use INT8. Attention and the output projection use FP32.",
+            "",
+        ])
+    if results["int8-dynamic"].get("quantization_scope") == "encoder-ffn-interior":
+        lines.extend([
+            ("The interior encoder feed-forward layers use INT8. The first and last "
+             "tenth of encoder layers, attention, and the output projection use FP32."),
+            "",
+        ])
+    lines.extend([
         "| Language | Metric | FP32 | INT8 | Limit | Headroom |",
         "| --- | --- | ---: | ---: | ---: | ---: |",
-    ]
+    ])
     for language, entry in manifest["languages"].items():
         for metric in (("cer",) if entry["metric"] == "cer" else ("wer", "cer")):
             reference, measured = fp32[language][metric], int8[language][metric]
