@@ -15,7 +15,7 @@ from onnx import TensorProto, helper, numpy_helper
 from fast_omniasr.llm.onnx_backend import _decoder_options
 
 
-def export(source, output):
+def export(source, output, *, right_padded=False):
     model = onnx.load(source, load_external_data=False)
     graph = model.graph
     inputs = {value.name: value for value in graph.input}
@@ -57,14 +57,32 @@ def export(source, output):
         qkv = [f"shared_{kind}_{i}" for kind in ("q", "k", "v")]
         nodes = [helper.make_node("Reshape", [value, "shared_qkv_shape"], [name])
                  for value, name in zip([query, *(join.input[1] for join in joins)], qkv)]
+        attention_inputs = [*qkv, *past, "sequence_ends", "total_length"]
+        if not right_padded:
+            attention_inputs += ["", "", "", "padding_bias"]
         nodes.append(helper.make_node(
-            "GroupQueryAttention", [*qkv, *past, "sequence_ends", "total_length", "", "", "",
-                                    "padding_bias"],
+            "GroupQueryAttention", attention_inputs,
             [reshape.output[0], f"present_key_{i}", f"present_value_{i}"],
             domain="com.microsoft", num_heads=heads, kv_num_heads=heads,
         ))
         replacements[reshape.output[0]] = nodes
 
+    if right_padded:
+        joined = next(node for node in graph.node
+                      if node.op_type == "Concat" and node.input[0] == "context")
+        joined_value = joined.output[0]
+        # Place BOS immediately after each row's audio, before its right padding.
+        replacements[joined_value] = [
+            helper.make_node("Concat", list(joined.input), ["unpacked_prompt"], axis=1),
+            helper.make_node("GatherND", ["unpacked_prompt", "prompt_indices"],
+                                     [joined_value], batch_dims=1),
+        ]
+        projection = producer(producer("logits", "Identity").input[0], "MatMul")
+        last = producer(projection.input[0], "Gather")
+        replacements[last.output[0]] = [
+            helper.make_node("GatherND", [last.input[0], "last_positions"], list(last.output),
+                             batch_dims=1),
+        ]
     nodes = {}
     for node in graph.node:
         if node.output[0] in replacements:
@@ -101,9 +119,15 @@ def export(source, output):
     graph.input.extend([
         helper.make_tensor_value_info("sequence_ends", TensorProto.INT32, ["batch"]),
         helper.make_tensor_value_info("total_length", TensorProto.INT32, []),
-        helper.make_tensor_value_info("padding_bias", TensorProto.FLOAT,
-                                      ["batch", 1, "query", "total"]),
     ])
+    if right_padded:
+        graph.input.extend([
+            helper.make_tensor_value_info("prompt_indices", TensorProto.INT64, ["batch", "query", 1]),
+            helper.make_tensor_value_info("last_positions", TensorProto.INT64, ["batch", 1]),
+        ])
+    else:
+        graph.input.append(helper.make_tensor_value_info(
+            "padding_bias", TensorProto.FLOAT, ["batch", 1, "query", "total"]))
     for value in [*graph.input, *graph.output]:
         if value.name.startswith(("past_", "present_")):
             dims = value.type.tensor_type.shape.dim
@@ -115,12 +139,12 @@ def export(source, output):
     onnx.save(model, output)
 
 
-def compare(directory, steps, prefix_lengths=(11, 17)):
+def compare(directory, steps, prefix_lengths=(11, 17), *, right_padded=False):
     source = directory / "decoder_batched.onnx"
     # Keep external-data paths relative to the same weight directory.
     with tempfile.NamedTemporaryFile(suffix=".onnx", dir=directory) as temporary:
         output = Path(temporary.name)
-        export(source, output)
+        export(source, output, right_padded=right_padded)
         opts, _keepalive = _decoder_options(directory)
         reference = ort.InferenceSession(str(source), opts, providers=["CPUExecutionProvider"])
         experiment = ort.InferenceSession(str(output), opts, providers=["CPUExecutionProvider"])
@@ -134,7 +158,10 @@ def compare(directory, steps, prefix_lengths=(11, 17)):
         offsets = prefix - lengths
         rng = np.random.default_rng(9)
         context = rng.normal(size=(2, prefix, hidden)).astype(np.float32)
-        context[0, :offsets[0]] = 0
+        right_context = np.zeros_like(context)
+        for row, (offset, length) in enumerate(zip(offsets, lengths, strict=True)):
+            context[row, :offset] = 0
+            right_context[row, :length] = context[row, offset:]
         token = np.zeros((2, 1), np.int64)
         initial = [np.empty((2, 0, heads, width), np.float32) for _ in cache_names]
         buffers = [ort.OrtValue.ortvalue_from_shape_and_type((2, heads, capacity, width),
@@ -157,10 +184,27 @@ def compare(directory, steps, prefix_lengths=(11, 17)):
             reference_times.append(time.perf_counter() - start)
             io = experiment.io_binding()
             io.bind_output("logits", "cpu")
-            bias = np.where(padding & (queries[:, None] != keys), -np.inf, 0).astype(np.float32)
-            for name, value in {**inputs, "padding_bias": bias,
-                                "sequence_ends": np.full(2, total - 1, np.int32),
-                                "total_length": np.array(total, np.int32)}.items():
+            if right_padded:
+                physical = np.arange(total - past, dtype=np.int64)
+                indices = np.broadcast_to(physical, (2, len(physical)))
+                if not step:
+                    split = lengths[:, None]
+                    indices = np.where(indices == split, prefix,
+                                       np.where(indices > split, indices - 1, indices))
+                inputs.update(
+                    context=right_context if not step else right_context[:, :0],
+                    position_ids=(np.broadcast_to(physical, indices.shape) if not step
+                                  else (lengths + step)[:, None]),
+                    prompt_indices=indices[:, :, None],
+                    last_positions=lengths[:, None] if not step else np.zeros((2, 1), np.int64),
+                    sequence_ends=(lengths + step).astype(np.int32),
+                )
+            else:
+                inputs["padding_bias"] = np.where(
+                    padding & (queries[:, None] != keys), -np.inf, 0).astype(np.float32)
+                inputs["sequence_ends"] = np.full(2, total - 1, np.int32)
+            inputs["total_length"] = np.array(total, np.int32)
+            for name, value in inputs.items():
                 io.bind_cpu_input(name, np.ascontiguousarray(value) if value.ndim else value)
             for name, buffer in zip(cache_names, buffers, strict=True):
                 io.bind_ortvalue_input(name, buffer)
@@ -171,8 +215,13 @@ def compare(directory, steps, prefix_lengths=(11, 17)):
             result = io.get_outputs()
             for actual, buffer, wanted in zip(result[1:], buffers, initial, strict=True):
                 assert actual.data_ptr() == buffer.data_ptr()
-                np.testing.assert_allclose(actual.numpy()[:, :, :total].transpose(0, 2, 1, 3),
-                                           wanted, rtol=1e-3, atol=5e-4)
+                actual_cache = actual.numpy()[:, :, :total].transpose(0, 2, 1, 3)
+                if right_padded:
+                    for row, offset in enumerate(offsets):
+                        np.testing.assert_allclose(actual_cache[row, :total - offset],
+                                                   wanted[row, offset:], rtol=1e-3, atol=5e-4)
+                else:
+                    np.testing.assert_allclose(actual_cache, wanted, rtol=1e-3, atol=5e-4)
             logits = result[0].numpy()
             worst = max(worst, float(np.max(np.abs(logits - expected))))
             np.testing.assert_allclose(logits, expected, rtol=1e-3, atol=5e-4)
@@ -183,6 +232,7 @@ def compare(directory, steps, prefix_lengths=(11, 17)):
             "onnxruntime": ort.__version__,
             "threads": 4,
             "prefix_lengths": list(prefix_lengths),
+            "padding": "right" if right_padded else "left",
             "token_checks_matched": 2 * steps,
             "max_abs_logit_difference": worst,
             "reference_prefill_seconds": reference_times[0],
@@ -201,6 +251,7 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--prefix-lengths", nargs=2, type=int, default=(11, 17))
+    parser.add_argument("--right-padded", action="store_true")
     args = parser.parse_args()
     if args.steps < 1:
         parser.error("--steps must be positive")
@@ -211,4 +262,5 @@ if __name__ == "__main__":
         context_limit = json.loads(config_path.read_text())["max_seq_len"]
         if max(args.prefix_lengths) + args.steps > context_limit:
             parser.error("The prefix and decoding steps exceed the model context limit")
-    print(json.dumps(compare(args.directory, args.steps, args.prefix_lengths), indent=2))
+    print(json.dumps(compare(args.directory, args.steps, args.prefix_lengths,
+                             right_padded=args.right_padded), indent=2))
