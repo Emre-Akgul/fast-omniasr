@@ -9,7 +9,14 @@ from pathlib import Path
 
 import numpy as np
 
-from ..audio import DEFAULT_CHUNK_LENGTH, load_audio, prepare_chunks, prepare_transcription_audio
+from ..audio import (
+    DEFAULT_CHUNK_LENGTH,
+    AudioSource,
+    is_audio_source,
+    load_audio,
+    prepare_chunks,
+    prepare_transcription_audio,
+)
 from ..options import (
     check_batch_size,
     check_beam_size,
@@ -430,12 +437,12 @@ class OmniASRLLM:
 
     def transcribe(
         self,
-        audio: str | Path | np.ndarray,
+        audio: AudioSource | np.ndarray,
         *,
         sample_rate: int = 16000,
         max_new_tokens: int = 512,
         lang: str | None = None,
-        convert_audio: bool = False,
+        convert_audio: bool = True,
         repetition_penalty: float = 1,
         beam_size: int = 1,
         length_norm: bool = False,
@@ -443,8 +450,8 @@ class OmniASRLLM:
     ) -> LLMTranscription:
         """Greedy-decode one clip. `lang` conditions on an upstream language code
         (e.g. "eng_Latn"); without it the model's learned no-language row is used.
-        `convert_audio=True` downmixes and resamples audio that isn't mono 16 kHz (the
-        `resample` extra); by default it is rejected. `repetition_penalty` above 1
+        Audio is downmixed and resampled to 16 kHz by default (the `resample` extra).
+        Set `convert_audio=False` to require mono 16 kHz input. `repetition_penalty` above 1
         discourages tokens already generated, as in faster-whisper; 1 leaves the model's
         output untouched. It can end loops on audio with no speech, but it can also end a
         transcript early, because a penalized token can lose to EOS, which is never
@@ -460,7 +467,7 @@ class OmniASRLLM:
             max_new_tokens, repetition_penalty, beam_size, length_norm)
         waveform = (
             load_audio(audio, convert_audio=convert_audio)
-            if isinstance(audio, (str, Path))
+            if is_audio_source(audio)
             else prepare_transcription_audio(audio, sample_rate, convert_audio=convert_audio)
         )
         if waveform.shape[1] > 30 * 16000:
@@ -470,7 +477,7 @@ class OmniASRLLM:
                             beam_size, length_norm, **({"confidence": True} if confidence else {}))
 
     def transcribe_batch(self, audios, *, sample_rate=16000, max_new_tokens=512,
-                         lang=None, convert_audio=False, repetition_penalty=1, batch_size=None,
+                         lang=None, convert_audio=True, repetition_penalty=1, batch_size=None,
                          confidence=False):
         """Greedy-decode clips in input order with a shared or per-clip token budget.
 
@@ -485,7 +492,7 @@ class OmniASRLLM:
         check_flag("convert_audio", convert_audio)
         check_flag("confidence", confidence)
         penalty = _check_repetition_penalty(repetition_penalty)
-        if isinstance(audios, (str, Path, np.ndarray)):
+        if is_audio_source(audios) or isinstance(audios, np.ndarray):
             raise TypeError("Expected an iterable of clips. Wrap a single path or waveform in a list.")
         clips = list(audios)
         if isinstance(max_new_tokens, np.ndarray):
@@ -504,7 +511,7 @@ class OmniASRLLM:
         for index, clip in enumerate(clips):
             try:
                 audio = (load_audio(clip, convert_audio=convert_audio)
-                         if isinstance(clip, (str, Path))
+                         if is_audio_source(clip)
                          else prepare_transcription_audio(clip, sample_rate, convert_audio=convert_audio))
                 if audio.shape[1] > 30 * 16000:
                     raise ValueError("This runtime supports clips of at most 30 seconds")
@@ -514,9 +521,15 @@ class OmniASRLLM:
         if not waveforms:
             return []
         self._warn_without_language(lang)
+        return self._decode_many(waveforms, limits, language, penalty, batch_size, confidence=confidence)
+
+    def _decode_many(self, waveforms, limits, language, penalty, batch_size, *,
+                     beam_size=1, length_norm=False, serial=False, confidence=False):
         score_options = {"confidence": True} if confidence else {}
-        if not self._use_batched_decoder():
-            return [self._decode(audio, limit, language, penalty, **score_options)
+        if not waveforms:
+            return []
+        if serial or beam_size > 1 or not self._use_batched_decoder():
+            return [self._decode(audio, limit, language, penalty, beam_size, length_norm, **score_options)
                     for audio, limit in zip(waveforms, limits, strict=True)]
         with self._ensure_lock("_lock"):
             if self.closed:
@@ -640,19 +653,20 @@ class OmniASRLLM:
 
     def transcribe_long(
         self,
-        audio: str | Path | np.ndarray,
+        audio: AudioSource | np.ndarray,
         *,
         sample_rate: int = 16000,
         chunk_length: float = DEFAULT_CHUNK_LENGTH,
         max_new_tokens: int = 512,
         lang: str | None = None,
-        convert_audio: bool = False,
+        convert_audio: bool = True,
         repetition_penalty: float = 1,
         beam_size: int = 1,
         length_norm: bool = False,
         confidence: bool = False,
         vad_filter: bool = False,
         vad_options=None,
+        batch_size: int = 1,
     ) -> LLMTranscription:
         """Transcribe a recording of any length by cutting it every `chunk_length` seconds
         (at most 30) and joining the text in order. Chunks don't overlap and nothing is
@@ -666,23 +680,28 @@ class OmniASRLLM:
         dict of its fields. A chunk then holds at most `chunk_length` seconds of audio, but
         its `start` and `end` can span more, since silence is left out. If the VAD finds no
         speech, the decoder doesn't run and the result has empty text and no chunks.
-        Non-speech the VAD mistakes for speech, such as some tones, is still decoded."""
+        Non-speech the VAD mistakes for speech, such as some tones, is still decoded.
+
+        `batch_size` limits the number of chunks decoded together. Supported ONNX
+        bundles batch greedy decoding. Beam search, BF16, Torch and older bundles
+        process chunks sequentially."""
         check_flag("confidence", confidence)
         max_new_tokens, repetition_penalty, beam_size = self._check_request(
             max_new_tokens, repetition_penalty, beam_size, length_norm)
+        batch_size = check_batch_size(batch_size)
         chunks = prepare_chunks(audio, sample_rate, chunk_length=chunk_length,
                                 convert_audio=convert_audio, max_chunk_length=30,
                                 vad_filter=vad_filter, vad_options=vad_options)
         self._warn_without_language(lang)
         language = self._language(lang)
-        results = []
-        for start, end, waveform, _ in chunks:
-            result = self._decode(waveform, max_new_tokens, language, repetition_penalty,
-                                  beam_size, length_norm,
-                                  **({"confidence": True} if confidence else {}))
-            results.append(LLMTranscriptionChunk(start, end, result.text, result.token_ids,
-                                                 result.stop_reason, result.token_logprobs,
-                                                 result.avg_logprob))
+        decoded = self._decode_many(
+            [chunk.audio for chunk in chunks], [max_new_tokens] * len(chunks), language,
+            repetition_penalty, batch_size, beam_size=beam_size, length_norm=length_norm,
+            serial=batch_size == 1, confidence=confidence,
+        )
+        results = [LLMTranscriptionChunk(chunk.start, chunk.end, result.text, result.token_ids,
+                                         result.stop_reason, result.token_logprobs, result.avg_logprob)
+                   for chunk, result in zip(chunks, decoded, strict=True)]
         reasons = [chunk.stop_reason for chunk in results if chunk.stop_reason != "eos"]
         logprobs = tuple(score for chunk in results for score in chunk.token_logprobs)
         return LLMTranscription(
