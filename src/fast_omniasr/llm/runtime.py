@@ -457,37 +457,52 @@ class OmniASRLLM:
         Updated ONNX bundles batch the decoder across unequal audio lengths.
         Legacy bundles and Torch models process the clips sequentially.
         """
+        if self.closed:
+            raise RuntimeError("This OmniASRLLM model is closed")
+        check_flag("convert_audio", convert_audio)
+        penalty = _check_repetition_penalty(repetition_penalty)
+        if isinstance(audios, (str, Path, np.ndarray)):
+            raise TypeError("Expected an iterable of clips. Wrap a single path or waveform in a list.")
         clips = list(audios)
-        limits = (list(max_new_tokens) if isinstance(max_new_tokens, (tuple, list))
-                  else [max_new_tokens] * len(clips))
-        if len(limits) != len(clips):
-            raise ValueError("Expected one max_new_tokens value per clip")
-        if not clips:
-            return []
-        if self.backend != "onnx" or not self.onnx.batched:
-            return [self.transcribe(clip, sample_rate=sample_rate, max_new_tokens=limit,
-                                    lang=lang, convert_audio=convert_audio,
-                                    repetition_penalty=repetition_penalty)
-                    for clip, limit in zip(clips, limits)]
-        for limit in limits:
-            self._check_request(limit, repetition_penalty, 1, False)
-        self._warn_without_language(lang)
+        if isinstance(max_new_tokens, np.ndarray):
+            if max_new_tokens.ndim != 1 or max_new_tokens.dtype.kind not in "iu":
+                raise ValueError("max_new_tokens must be a one-dimensional integer array")
+            max_new_tokens = max_new_tokens.tolist()
+        if isinstance(max_new_tokens, (tuple, list)):
+            if len(max_new_tokens) != len(clips):
+                raise ValueError("Expected one max_new_tokens value per clip")
+            limits = [self._check_request(limit, penalty)[0] for limit in max_new_tokens]
+        else:
+            limit, _, _ = self._check_request(max_new_tokens, penalty)
+            limits = [limit] * len(clips)
         language = self._language(lang)
-        with self._ensure_lock("_lock"):
-            if self.closed:
-                raise RuntimeError("This OmniASRLLM model is closed")
-            contexts = []
-            for clip in clips:
+        waveforms = []
+        for index, clip in enumerate(clips):
+            try:
                 audio = (load_audio(clip, convert_audio=convert_audio)
                          if isinstance(clip, (str, Path))
                          else prepare_audio(clip, sample_rate, convert_audio=convert_audio))
                 if audio.shape[1] > 30 * 16000:
                     raise ValueError("This runtime supports clips of at most 30 seconds")
+            except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid audio at index {index}: {exc}") from exc
+            waveforms.append(audio)
+        if not waveforms:
+            return []
+        self._warn_without_language(lang)
+        if self.backend != "onnx" or not self.onnx.batched:
+            return [self._decode(audio, limit, language, penalty)
+                    for audio, limit in zip(waveforms, limits, strict=True)]
+        with self._ensure_lock("_lock"):
+            if self.closed:
+                raise RuntimeError("This OmniASRLLM model is closed")
+            contexts = []
+            for audio in waveforms:
                 ctx = self.onnx.encode(audio)
                 if language is not None:
                     ctx[:, -1] = language
                 contexts.append(ctx[0])
-            return self._decode_batch(contexts, limits, repetition_penalty)
+            return self._decode_batch(contexts, limits, penalty)
 
     def _decode_batch(self, contexts, limits, penalty):
         lengths = np.array([len(ctx) for ctx in contexts])
@@ -616,7 +631,7 @@ class OmniASRLLM:
                                                  result.stop_reason))
         reasons = [chunk.stop_reason for chunk in results if chunk.stop_reason != "eos"]
         return LLMTranscription(
-            " ".join(chunk.text for chunk in results if chunk.text),
+            " ".join(text for chunk in results if (text := chunk.text.strip())),
             [token for chunk in results for token in chunk.token_ids],
             reasons[0] if reasons else "eos",
             tuple(results),

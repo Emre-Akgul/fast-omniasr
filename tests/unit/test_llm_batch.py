@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from fast_omniasr.llm import OmniASRLLM
 
@@ -42,9 +43,39 @@ def test_legacy_model_uses_single_clip_path():
     model = object.__new__(OmniASRLLM)
     model.backend = "onnx"
     model.onnx = SimpleNamespace(batched=False)
-    model.transcribe = lambda clip, **kw: (clip, kw["max_new_tokens"])
-    assert model.transcribe_batch(["a.wav", "b.wav"], max_new_tokens=[1, 3]) == [
-        ("a.wav", 1), ("b.wav", 3)]
+    model.closed = False
+    model._decode = lambda audio, limit, *_: (audio.shape[-1], limit)
+    with pytest.warns(UserWarning):
+        assert model.transcribe_batch([np.zeros(400), np.zeros(800)],
+                                      max_new_tokens=np.array([1, 3])) == [(400, 1), (800, 3)]
+
+
+def test_batch_validates_all_audio_before_encoding():
+    model = object.__new__(OmniASRLLM)
+    model.closed = False
+    model.backend = "onnx"
+    model.onnx = SimpleNamespace(batched=True, encode=lambda _: pytest.fail("encoded invalid batch"))
+    with pytest.raises(ValueError, match="index 1"):
+        model.transcribe_batch([np.zeros(400), np.zeros(1)])
+
+
+@pytest.mark.parametrize("audio", ["file.wav", np.zeros(400)])
+def test_batch_rejects_a_single_clip(audio):
+    model = object.__new__(OmniASRLLM)
+    model.closed = False
+    with pytest.raises(TypeError, match="Wrap a single"):
+        model.transcribe_batch(audio)
+
+
+def test_empty_batch_checks_state_and_options():
+    model = object.__new__(OmniASRLLM)
+    model.closed = False
+    with pytest.raises(ValueError, match="max_new_tokens"):
+        model.transcribe_batch([], max_new_tokens=0)
+    assert model.transcribe_batch([]) == []
+    model.closed = True
+    with pytest.raises(RuntimeError, match="closed"):
+        model.transcribe_batch([])
 
 
 def test_bf16_tie_replays_only_the_uncertain_row_from_its_unpadded_context():

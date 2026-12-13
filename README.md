@@ -164,7 +164,7 @@ result = model.transcribe_numpy(waveform, sample_rate=48000, convert_audio=True)
 
 This averages the channels of `(samples, channels)` audio and resamples to 16 kHz with [soxr](https://github.com/dofuuz/python-soxr). The channel order of NumPy input isn't guessed: an array with more channels than samples is rejected. The length limits apply to the converted audio.
 
-For recordings longer than about 15 seconds, use `transcribe_long`, on `OmniASR` and `OmniASRLLM`. It cuts the audio every `chunk_length` seconds (default 15), transcribes the chunks and joins the text in order. There's no overlap handling, so a word on a cut can be damaged:
+For recordings longer than about 15 seconds, use `transcribe_long`, on `OmniASR` and `OmniASRLLM`. It cuts the audio every `chunk_length` seconds (default 15), transcribes the chunks, trims whitespace around each chunk, and joins nonempty text with a single space. The per-chunk and single-clip text retain the tokenizer output. There's no overlap handling, so a word on a cut can be damaged:
 
 ```python
 result = model.transcribe_long("meeting.wav")
