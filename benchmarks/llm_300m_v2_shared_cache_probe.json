@@ -3,7 +3,6 @@
   "revision": "733a90f4b083ddc45a80235fba9491897e51f292",
   "backend": "onnxruntime",
   "device": "cpu",
-  "precision": "fp32",
   "protocol": "Two synthetic audio contexts per run. Tokens are fed from the original decoder. Checks cover greedy tokens, logits, cache slices, and identical past and present buffer addresses. Timings are exploratory, with one warm sequence per configuration. Prefill includes the first inference call. Concurrent asset download can affect timing.",
   "runs": [
     {
@@ -21,7 +20,8 @@
       "reference_decode_median_seconds": 0.37679468500004987,
       "shared_decode_median_seconds": 0.3313176059998568,
       "static_capacity_positions": 293,
-      "static_cache_bytes": 230424576
+      "static_cache_bytes": 230424576,
+      "precision": "fp32"
     },
     {
       "padding": "left",
@@ -38,7 +38,8 @@
       "reference_decode_median_seconds": 0.8961255070003062,
       "shared_decode_median_seconds": 0.34236016900013055,
       "static_capacity_positions": 1510,
-      "static_cache_bytes": 1187512320
+      "static_cache_bytes": 1187512320,
+      "precision": "fp32"
     },
     {
       "padding": "right",
@@ -55,7 +56,28 @@
       "reference_decode_median_seconds": 0.36564418100033436,
       "shared_decode_median_seconds": 0.3224051590000272,
       "static_capacity_positions": 293,
-      "static_cache_bytes": 230424576
+      "static_cache_bytes": 230424576,
+      "precision": "fp32"
+    },
+    {
+      "precision": "fp16",
+      "device": "cpu",
+      "onnxruntime": "1.23.2",
+      "threads": 4,
+      "prefix_lengths": [
+        217,
+        277
+      ],
+      "padding": "right",
+      "token_checks_matched": 32,
+      "max_abs_logit_difference": 0.0028607845306396484,
+      "reference_prefill_seconds": 5.12070275699989,
+      "shared_prefill_seconds": 5.331733855999573,
+      "reference_decode_median_seconds": 0.3816683039999589,
+      "shared_decode_median_seconds": 0.34936821300016163,
+      "static_capacity_positions": 293,
+      "cache_dtype": "float16",
+      "static_cache_bytes": 115212288
     }
   ],
   "runtime_speech_parity": {
@@ -135,6 +157,7 @@
           "max_new_tokens"
         ]
       }
-    ]
+    ],
+    "precision": "fp32"
   }
 }

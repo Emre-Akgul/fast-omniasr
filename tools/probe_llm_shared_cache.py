@@ -55,6 +55,10 @@ def export(source, output, *, right_padded=False):
             raise ValueError(f"Expected {op} producing {name}, found {node.op_type}")
         return node
 
+    def before_cast(name):
+        node = producers[name]
+        return node.input[0] if node.op_type == "Cast" else name
+
     attend = {node.input[0]: node for node in graph.node if node.op_type == "MatMul"}
     transposes = {node.input[0]: node for node in graph.node if node.op_type == "Transpose"}
     reshapes = {node.input[0]: node for node in graph.node if node.op_type == "Reshape"}
@@ -110,8 +114,8 @@ def export(source, output, *, right_padded=False):
             helper.make_node("GatherND", ["unpacked_prompt", "prompt_indices"],
                                      [joined_value], batch_dims=1),
         ]
-        projection = producer(producer("logits", "Identity").input[0], "MatMul")
-        last = producer(projection.input[0], "Gather")
+        projection = producer(before_cast(producer("logits", "Identity").input[0]), "MatMul")
+        last = producer(before_cast(projection.input[0]), "Gather")
         replacements[last.output[0]] = [
             helper.make_node("GatherND", [last.input[0], "last_positions"], list(last.output),
                              batch_dims=1),

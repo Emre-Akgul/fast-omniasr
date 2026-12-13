@@ -381,8 +381,13 @@ def test_shared_cache_probe_preserves_batched_attention(tmp_path, right_padded, 
     probe = load("shared_cache_probe", ROOT / "tools/probe_llm_shared_cache.py")
     with torch.inference_mode():
         lowering.export_decoder(traced_decoder(tmp_path), tmp_path)
-    batched.export(tmp_path / "decoder.onnx", tmp_path / "decoder_batched.onnx", half_cache=half_cache)
-    probe.compare(tmp_path, 8, right_padded=right_padded)
+    bundle = tmp_path
+    if half_cache:
+        converter = load("precision_converter", ROOT / "tools/convert_precision.py")
+        bundle = tmp_path / "fp16"
+        converter.convert_graph(tmp_path / "decoder.onnx", bundle / "decoder.onnx", "fp16")
+    batched.export(bundle / "decoder.onnx", bundle / "decoder_batched.onnx", half_cache=half_cache)
+    probe.compare(bundle, 8, right_padded=right_padded)
 
 
 def test_shared_cache_runtime_compacts_once_and_updates_remaining_rows_in_place(tmp_path):
