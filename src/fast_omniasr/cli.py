@@ -66,6 +66,8 @@ def _load(args):
 def _request(args) -> tuple[bool, dict]:
     """Whether to use transcribe_long, and its keyword arguments."""
     request = {"convert_audio": args.convert_audio}
+    if args.confidence:
+        request["confidence"] = True
     if args.kind == "ctc":
         request["word_timestamps"] = args.word_timestamps
         decoder = _decoder(args)
@@ -95,6 +97,11 @@ def _decoder(args):
     return BeamSearchDecoder(hotwords=args.hotword or (), **options)
 
 
+def _unscored_fields(items):
+    added = {"token_probabilities", "token_logprobs", "avg_logprob", "probability"}
+    return {key: value for key, value in items if key not in added}
+
+
 def _print_text(path: str, result, many: bool) -> None:
     print(f"{path}: {result.text}" if many else result.text, flush=True)
     for word in getattr(result, "words", ()):
@@ -116,7 +123,8 @@ def _transcribe(args) -> int:
                 print(f"error: {path}: {exc}", file=sys.stderr, flush=True)
                 continue
             if args.json:
-                _write_json({"path": path, **asdict(result)})
+                fields = asdict(result) if args.confidence else asdict(result, dict_factory=_unscored_fields)
+                _write_json({"path": path, **fields})
             else:
                 _print_text(path, result, len(args.audio) > 1)
     return 1 if failed else 0
@@ -239,6 +247,7 @@ def build_parser() -> argparse.ArgumentParser:
     transcribe.add_argument("--chunk-length", type=float, help="seconds; implies --long")
     transcribe.add_argument("--vad", action="store_true",
                             help="cut at silence with Silero VAD; implies --long")
+    transcribe.add_argument("--confidence", action="store_true", help="include token confidence scores")
     transcribe.add_argument("--word-timestamps", action="store_true", help="CTC only")
     transcribe.add_argument("--lang", help="LLM only: language code such as eng_Latn")
     transcribe.add_argument("--max-new-tokens", type=int, help="LLM only")

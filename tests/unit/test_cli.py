@@ -383,3 +383,10 @@ def test_a_closed_pipe_is_not_an_error(ctc, monkeypatch):
     monkeypatch.setattr("fast_omniasr.cli.os.dup2", lambda *args: None)
     monkeypatch.setattr("sys.stdout.fileno", lambda: 1, raising=False)
     assert run("transcribe", "a.wav", "--model", "m") == 0
+
+
+def test_confidence_json_is_opt_in(ctc, capsys):
+    ctc.transcribe = lambda path, **kw: Transcription(
+        "word", (1,), (1, 1, 2), token_probabilities=(0.75,), avg_logprob=-0.28768)
+    assert run("transcribe", "a.wav", "--model", "m", "--confidence", "--json") == 0
+    assert lines(capsys)[0]["token_probabilities"] == [0.75]
