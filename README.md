@@ -404,7 +404,7 @@ python tools/fleurs_eval.py run --model ctc --backend tensorrt --precision mixed
 
 An earlier 40-clip English/Turkish experiment on an older TensorRT and profile reported 34/40 identical FP16 transcripts; those numbers are superseded by the measurements above.
 
-No quantized (INT8 or weight-only) models are published. They were evaluated on the same sample against explicit quality and efficiency gates: on the GPU none passed (TensorRT INT8 is at most about 1.2× faster than `fp16` and loses accuracy in some languages unless the front end stays in FP32, which makes it slower than `fp16`); on the CPU, ONNX Runtime dynamic INT8 passed, about 1.9× faster than fp32 with 0.63× the memory, with little accuracy headroom in German. See [benchmarks/quantization](benchmarks/quantization/README.md) for the results and `tools/quantize_ctc.py` to rerun them.
+CPU dynamic INT8 is published for [CTC 300M](https://huggingface.co/EmreAkgul/omniASR-CTC-300M-ONNX/tree/0c1da32447fde10bdfc7d17ea2776b868957cd83/int8) and [CTC 300M v2](https://huggingface.co/EmreAkgul/omniASR-CTC-300M-v2-ONNX/tree/dcb9aa89cc142268b8de41dd04b8b5a12a55ad4e/int8). Load a published variant with `OmniASR.from_pretrained(repo_id, precision="int8", device="cpu")`. Each model card links to its per-language FLEURS parity report and FP32 reference. See [benchmarks/quantization](benchmarks/quantization/README.md) for the evaluation and commands.
 
 ## Benchmark and tests
 

@@ -1,7 +1,6 @@
 # INT8 and weight-only quantization of the CTC model (evaluation)
 
-**Verdict.** Nothing quantized is published or supported yet; this is the evidence for
-deciding whether to.
+This evaluation compared quantized variants on the 300M v2 checkpoint before the CPU dynamic INT8 releases.
 
 - **CPU: two variants pass every gate.** `int8-dynamic` is 1.9x faster than fp32 with 0.63x
   the memory and a quarter of the download, but its German WER sits 0.02 points under the
@@ -13,9 +12,7 @@ deciding whether to.
   are all slower than the published fp16 graph.
 - **4-bit weights** fail the quality gate on 5 of 8 languages.
 
-Shipping the CPU `int8-dynamic` graph would also take a published artifact, a runtime
-`precision` option for it and its own FLEURS gate in CI; that is a maintainer decision,
-not part of this evaluation.
+The [300M](https://huggingface.co/EmreAkgul/omniASR-CTC-300M-ONNX/blob/0c1da32447fde10bdfc7d17ea2776b868957cd83/parity/ctc_int8.json) and [300M v2](https://huggingface.co/EmreAkgul/omniASR-CTC-300M-v2-ONNX/blob/dcb9aa89cc142268b8de41dd04b8b5a12a55ad4e/parity/ctc_int8.json) Hub revisions include the CPU dynamic INT8 graph and its release parity report. The release gate compares each candidate to its own FP32 source on all 160 pinned FLEURS clips.
 
 `tools/quantize_ctc.py` builds the variants, scores them on the pinned FLEURS sample
 (`benchmarks/fleurs/manifest.json`: 8 languages x 20 test utterances, 1,788 s of audio) and
