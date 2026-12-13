@@ -4,6 +4,7 @@ import json
 import math
 import numbers
 import threading
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from ..audio import (
     prepare_transcription_audio,
 )
 from ..options import (
+    DEFAULT_BATCH_SIZE,
     check_batch_size,
     check_beam_size,
     check_device,
@@ -27,6 +29,7 @@ from ..options import (
     resolve_threads,
 )
 from ..precision import check_precision
+from ..results import TranscriptionChunkResult, TranscriptionResult
 from ..tokenizer import Tokenizer
 
 # Every value LLMTranscription.stop_reason can take: "eos" means the transcript is
@@ -165,7 +168,7 @@ def list_languages(repo_id: str, *, revision: str | None = None,
 
 
 @dataclass(frozen=True)
-class LLMTranscriptionChunk:
+class LLMTranscriptionChunk(TranscriptionChunkResult):
     start: float  # seconds into the recording
     end: float
     text: str
@@ -174,7 +177,7 @@ class LLMTranscriptionChunk:
 
 
 @dataclass(frozen=True)
-class LLMTranscription:
+class LLMTranscription(TranscriptionResult):
     text: str
     token_ids: list[int]
     stop_reason: str  # one of STOP_REASONS
@@ -467,17 +470,21 @@ class OmniASRLLM:
         return self._decode(waveform, max_new_tokens, self._language(lang), repetition_penalty,
                             beam_size, length_norm)
 
-    def transcribe_batch(self, audios, *, sample_rate=16000, max_new_tokens=512,
-                         lang=None, convert_audio=True, repetition_penalty=1, batch_size=None):
+    def transcribe_batch(self, audios, sample_rate=16000, *, max_new_tokens=512,
+                         lang=None, convert_audio=True, repetition_penalty=1,
+                         batch_size=DEFAULT_BATCH_SIZE):
         """Greedy-decode clips in input order with a shared or per-clip token budget.
 
         Updated ONNX bundles batch the decoder across unequal audio lengths.
-        An optional batch_size limits the number of decoder rows, grouping clips
+        The batch_size limits the number of decoder rows (four by default), grouping clips
         of similar duration. BF16, legacy bundles and Torch models process clips sequentially.
         """
         if self.closed:
             raise RuntimeError("This OmniASRLLM model is closed")
-        if batch_size is not None:
+        if batch_size is None:
+            warnings.warn("batch_size=None is deprecated. Pass an explicit batch size.",
+                          DeprecationWarning, stacklevel=2)
+        else:
             batch_size = check_batch_size(batch_size)
         check_flag("convert_audio", convert_audio)
         penalty = _check_repetition_penalty(repetition_penalty)
