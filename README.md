@@ -32,7 +32,9 @@ published CTC ONNX graph runs serially with either requested batch size. Rows la
 The linked report currently contains 38 of the 52 planned cases. The remaining cases are still running.
 
 ```bash
-python benchmarks/benchmark_long.py --output benchmarks/long_form.json
+python benchmarks/benchmark_long.py --output benchmarks/long_form.json \
+  --ctc-revision dcb9aa89cc142268b8de41dd04b8b5a12a55ad4e \
+  --include-int8 --build-ctc-batch-export --threads 8
 ```
 
 See the [benchmark notes](benchmarks/README.md#ten-minute-transcription-comparison)

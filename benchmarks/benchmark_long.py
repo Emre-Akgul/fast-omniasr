@@ -1,6 +1,8 @@
 """Generate a long-recording comparison of fast-omniasr and upstream omnilingual-asr.
 
-    python benchmarks/benchmark_long.py --output benchmarks/long_form.json
+    python benchmarks/benchmark_long.py --output benchmarks/long_form.json \
+        --include-int8 --ctc-revision dcb9aa89cc142268b8de41dd04b8b5a12a55ad4e \
+        --build-ctc-batch-export --threads 8
 
 Use --devices cpu on a CPU-only machine. The default matrix uses the published
 300M v2 checkpoints, FLEURS test audio, and batches of 1 and 4 chunks. Each row
@@ -84,10 +86,24 @@ def configurations(args):
                             or (device == "cpu" and precision == "fp16" and engine == "upstream")):
                         continue  # backend lacks required CPU kernels for these modes
                     for batch in args.batch_sizes:
-                        yield engine, kind, device, precision, batch
+                        yield engine, kind, device, precision, batch, "published"
+                        if args.ctc_batch_export and engine == "fast-omniasr" and kind == "ctc":
+                            yield engine, kind, device, precision, batch, "batch-export"
                 if args.include_int8 and (engine, kind, device) == ("fast-omniasr", "ctc", "cpu"):
                     for batch in args.batch_sizes:
-                        yield engine, kind, device, "int8", batch
+                        yield engine, kind, device, "int8", batch, "published"
+
+
+def build_ctc_batch_export(args):
+    bundle = args.ctc_batch_export
+    source = bundle / "model.onnx"
+    if not source.is_file():
+        subprocess.run([sys.executable, str(ROOT / "export_onnx.py"), "--batch",
+                        "--model", "omniASR_CTC_300M_v2", "--output", str(source)], check=True)
+    missing = [p for p in args.precisions if p != "fp32" and not (bundle / p / "model.onnx").is_file()]
+    if missing:
+        subprocess.run([sys.executable, str(ROOT / "tools" / "convert_precision.py"),
+                        str(bundle), "--precision", *missing], check=True)
 
 
 def package_versions():
@@ -105,7 +121,7 @@ def package_versions():
 def run_case(args, spec, input_file, sample):
     from contextlib import nullcontext
 
-    engine, kind, device, precision, batch = spec
+    engine, kind, device, precision, batch, graph_kind = spec
     is_llm = kind == "llm"
     identity = {}
     memory = GpuMemorySampler() if device == "cuda" else nullcontext()
@@ -120,7 +136,7 @@ def run_case(args, spec, input_file, sample):
             load_options = {"device": device, "precision": precision, "threads": args.threads}
             if is_llm:
                 load_options["low_memory"] = args.llm_low_memory
-            if not is_llm and args.ctc_batch_export:
+            if graph_kind == "batch-export":
                 bundle = args.ctc_batch_export
                 graph = (bundle if precision == "fp32" else bundle / precision) / "model.onnx"
                 tokenizer = bundle / "tokenizer.model"
@@ -181,6 +197,7 @@ def run_case(args, spec, input_file, sample):
     return {
         "engine": engine, "model": kind, "device": device, "precision": precision,
         "batch_size": batch, "batching_supported": batching_supported, "identity": identity,
+        "graph": graph_kind,
         "threads": args.threads, "wall_seconds": seconds, "runs_seconds": times,
         "load_seconds_including_download": load, "rtf": seconds / sample["seconds"],
         "peak_rss_mib": peak_rss_mib(), "peak_device_mib": sampler.peak if sampler else None,
@@ -201,7 +218,8 @@ def render_table(report):
             batch += " (serial)"
         rss = round(row["peak_rss_mib"]) if row["peak_rss_mib"] is not None else "—"
         device = round(row["peak_device_mib"]) if row["peak_device_mib"] is not None else "—"
-        lines.append("| {engine} | {model} | {device} | {precision} | ".format(**row)
+        engine = row["engine"] + (" batch export" if row["graph"] == "batch-export" else "")
+        lines.append(f"| {engine} | " + "{model} | {device} | {precision} | ".format(**row)
                      + f"{batch} | {row['wer_pct']:.2f} | {row['wall_seconds']:.2f} | "
                      + f"{rss} | {device} |")
     return "\n".join(lines) + "\n"
@@ -212,8 +230,11 @@ def main():
     parser.add_argument("--work-dir", type=Path, default=Path(".cache/long-benchmark"))
     parser.add_argument("--fleurs-audio-dir", type=Path)
     parser.add_argument("--model-cache", type=Path)
-    parser.add_argument("--ctc-batch-export", type=Path,
-                        help="optional directory with a batch-enabled OmniASR CTC 300M v2 export")
+    graph_options = parser.add_mutually_exclusive_group()
+    graph_options.add_argument("--ctc-batch-export", type=Path,
+                               help="also score a batch-enabled OmniASR CTC 300M v2 export")
+    graph_options.add_argument("--build-ctc-batch-export", action="store_true",
+                               help="export the batch-enabled CTC graph under the working directory")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--ctc-revision", default=REVISIONS["ctc"])
     parser.add_argument("--llm-revision", default=REVISIONS["llm"])
@@ -231,7 +252,7 @@ def main():
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--max-new-tokens", type=int, default=512)
-    parser.add_argument("--case", nargs=5, help=argparse.SUPPRESS)
+    parser.add_argument("--case", nargs=6, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if min(args.seconds, args.threads, args.repeats, args.max_new_tokens, *args.batch_sizes) < 1:
         parser.error("duration, threads, repetitions, token limit and batch sizes must be positive")
@@ -239,10 +260,14 @@ def main():
     # Keep model caches and inputs outside version control. Never record device product names.
     os.environ.setdefault("FAIRSEQ2_CACHE_DIR", str(args.work_dir.resolve() / "fairseq2"))
     args.output.parent.mkdir(parents=True, exist_ok=True)
+    if args.build_ctc_batch_export:
+        args.ctc_batch_export = args.work_dir / "ctc-batch-export"
+        if not args.case:
+            build_ctc_batch_export(args)
     if args.case:
         sample_file = args.work_dir / "sample.json"
         sample = json.loads(sample_file.read_text(encoding="utf-8"))
-        spec = (*args.case[:4], int(args.case[4]))
+        spec = (*args.case[:4], int(args.case[4]), args.case[5])
         row = run_case(args, spec, args.work_dir / "fleurs-english-long.wav", sample)
         (args.work_dir / "case.json").write_text(json.dumps(row), encoding="utf-8")
         return 0
@@ -260,7 +285,8 @@ def main():
             log = args.work_dir / f"case-{index}.log"
             log.write_text(run.stderr, encoding="utf-8")
             print(f"Case failed. See {log}.", file=sys.stderr)
-            row = dict(zip(("engine", "model", "device", "precision", "batch_size"), spec, strict=True))
+            row = dict(zip(("engine", "model", "device", "precision", "batch_size", "graph"),
+                           spec, strict=True))
             error = run.stderr.lower()
             row["error"] = ("memory allocation failed" if any(s in error for s in
                             ("out of memory", "failed to allocate memory", "memoryerror"))

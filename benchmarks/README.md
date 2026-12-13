@@ -234,7 +234,9 @@ with `omnilingual-asr`, `fast-omniasr[onnx,hub]`, and CUDA runtime dependencies 
 For CUDA runs, install `fast-omniasr[cuda,hub]` instead of the CPU ONNX extra.
 
 ```bash
-python benchmarks/benchmark_long.py --output benchmarks/long_form.json
+python benchmarks/benchmark_long.py --output benchmarks/long_form.json \
+  --ctc-revision dcb9aa89cc142268b8de41dd04b8b5a12a55ad4e \
+  --include-int8 --build-ctc-batch-export --threads 8
 ```
 
 The script writes JSON and a Markdown table. It verifies the pinned FLEURS audio, then places
@@ -245,9 +247,9 @@ memory. CUDA rows also report sampled device memory for the benchmark process. M
 is measured separately and may include downloads on the first run.
 
 The default comparison uses batch sizes 1 and 4 with the published 300M v2 models.
-An ONNX CTC graph without a batch axis decodes serially in both rows. Use
-`--ctc-batch-export` with a matching `export_onnx.py --batch` bundle to measure actual CTC
-batching. The LLM reports its stop reasons, and both runtimes use greedy decoding with the
+The published CTC ONNX graph decodes serially at either batch size. The command
+adds measurements for a batch-enabled export built under the working directory.
+Use `--ctc-batch-export` to add measurements for a matching existing export. The LLM reports its stop reasons, and both runtimes use greedy decoding with the
 same language code. Reported WER includes the effect of each implementation's preprocessing
 and generation limits. Use `--devices cpu` on a CPU-only host and `--include-int8` with
 `--ctc-revision` pointing at a published INT8 bundle to include the INT8 CPU rows.
