@@ -4,23 +4,50 @@ A standalone inference runtime for [Meta's Omnilingual ASR](https://github.com/f
 
 ## Benchmark
 
-30-second clip on a consumer laptop GPU, through the public `OmniASR` API (`benchmarks/benchmark.py`, warm median of 10 runs, includes file load, normalization, inference and decoding):
+We transcribed the same ten-minute recording with the published 300M v2 models and
+upstream omnilingual-asr. The recording was assembled from pinned English FLEURS
+clips and split into 20-second spans. Wall time covers one complete transcription
+pass. Model loading is measured separately. Memory is peak usage per process.
+The runs used a server-class CPU and a CUDA device in the 40–48 GiB memory class.
 
-| Backend | Latency | Exact transcripts vs FP32 (40-clip FLEURS sample) |
-|---|---:|---:|
-| ONNX Runtime CUDA (FP32) | 358 ms | reference |
-| TensorRT FP32 | 374 ms | 40/40 |
-| TensorRT FP16 | **76 ms** | 34/40¹ |
+| Model | Runtime | Device | Precision | Batch | WER | Time | Peak RSS | Peak device memory |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| CTC | fast-omniasr batch export | CPU | FP32 | 1 | 21.41% | 33.51 s | 2,176 MiB | — |
+| CTC | fast-omniasr batch export | CPU | FP32 | 4 | 21.41% | 38.57 s | 4,746 MiB | — |
+| CTC | fast-omniasr | CPU | FP32 | 1 | 21.41% | 22.58 s | 2,324 MiB | — |
+| CTC | upstream | CPU | FP32 | 1 | 21.41% | 38.35 s | 3,256 MiB | — |
+| CTC | fast-omniasr | CPU | INT8 | 1 | 21.56% | 11.47 s | 1,270 MiB | — |
+| CTC | fast-omniasr batch export | CUDA | FP32 | 1 | 21.41% | 2.38 s | 1,650 MiB | 2,498 MiB |
+| CTC | fast-omniasr batch export | CUDA | FP32 | 4 | 21.41% | 2.27 s | 1,910 MiB | 3,546 MiB |
+| CTC | fast-omniasr | CUDA | FP32 | 1 | 21.41% | 1.95 s | 1,663 MiB | 2,502 MiB |
+| CTC | upstream | CUDA | FP32 | 1 | 21.41% | 2.23 s | 2,132 MiB | 2,388 MiB |
+| LLM | fast-omniasr | CPU | FP32 | 1 | 10.62% | 750.00 s | 7,972 MiB | — |
+| LLM | fast-omniasr | CPU | FP32 | 4 | 10.62% | 660.61 s | 13,319 MiB | — |
+| LLM | upstream | CPU | FP32 | 1 | 10.62% | 719.36 s | 13,224 MiB | — |
+| LLM | upstream | CPU | FP32 | 4 | 10.62% | 771.60 s | 13,226 MiB | — |
+| LLM | fast-omniasr | CUDA | BF16 | 4 | 10.62% | 38.80 s | 1,245 MiB | 7,646 MiB |
+| LLM | upstream | CUDA | BF16 | 4 | 10.62% | 13.94 s | 7,220 MiB | 5,678 MiB |
+| LLM | fast-omniasr | CUDA | FP16 | 4 | 10.62% | 24.46 s | 1,458 MiB | 9,780 MiB |
+| LLM | upstream | CUDA | FP16 | 4 | 10.62% | 13.04 s | 7,217 MiB | 5,678 MiB |
+| LLM | fast-omniasr | CUDA | FP32 | 1 | 10.62% | 52.63 s | 4,606 MiB | 9,696 MiB |
+| LLM | fast-omniasr | CUDA | FP32 | 4 | 10.62% | 32.22 s | 1,401 MiB | 15,852 MiB |
+| LLM | upstream | CUDA | FP32 | 1 | 10.62% | 56.89 s | 7,116 MiB | 7,902 MiB |
+| LLM | upstream | CUDA | FP32 | 4 | 10.62% | 28.25 s | 7,116 MiB | 11,770 MiB |
 
-¹ An earlier TensorRT and profile; on the current stack FP16 keeps 141/160 transcripts identical to FP32 on the larger FLEURS sample below.
+The [full JSON report](benchmarks/long_form.json) includes every precision and batch combination measured,
+serial and batched transcripts, model revisions, and the recording checksum. The
+published CTC ONNX graph runs serially with either requested batch size. Rows labeled
+`fast-omniasr batch export` use a separate batch-capable graph.
 
-**TensorRT FP16 trades a few near-tie token flips for speed.** On the 160-utterance, 8-language FLEURS sample with the current TensorRT, FP16 keeps 141/160 transcripts identical to FP32 and every language's WER within 0.5 points; `precision="mixed"` keeps the precision-sensitive convolutional front end in FP32 (150/160 identical, about twice the FP16 latency, still ~2.6× faster than FP32). The latency table above predates these measurements. See [Performance and accuracy](#performance-and-accuracy).
+```bash
+python benchmarks/benchmark_long.py --output benchmarks/long_form.json \
+  --ctc-revision dcb9aa89cc142268b8de41dd04b8b5a12a55ad4e \
+  --include-int8 --build-ctc-batch-export --threads 8
+```
 
-<details>
-<summary>Forward-only research harness numbers</summary>
-
-The same clip measured by the original exploration harness (H2D + inference + D2H only, no file load/decode, so not directly comparable to the table above): fairseq2 FP16 137.6 ms / 1,822 MiB, TensorRT FP16 79.8 ms / 1,380 MiB, TensorRT FP32 403.5 ms / 2,096 MiB. The harness's FP16 figure and the public API's closely agree (79.8 vs. 76.4 ms), which is what justifies quoting the public number as the headline.
-</details>
+See the [benchmark notes](benchmarks/README.md#ten-minute-transcription-comparison)
+for dependencies, preprocessing, and the CPU INT8 and batch-export commands. See
+[Performance and accuracy](#performance-and-accuracy) for the separate TensorRT results.
 
 ## Installation
 
