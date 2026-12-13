@@ -1,4 +1,4 @@
-"""Experimental CPU batch decoding with caller-owned ONNX Runtime K/V buffers."""
+"""Experimental batch decoding with caller-owned ONNX Runtime K/V buffers."""
 
 import numpy as np
 import onnxruntime as ort
@@ -7,9 +7,12 @@ import onnxruntime as ort
 class SharedCacheBatch:
     """One batch owns its buffers, which the decoder updates through I/O binding."""
 
-    def __init__(self, decoder, capacity):
+    def __init__(self, decoder, capacity, *, device="cpu", device_index=0, select_cuda_rows=None):
         self.decoder = decoder
         self.capacity = int(capacity)
+        self.device = device
+        self.device_index = device_index
+        self.select_cuda_rows = select_cuda_rows
         inputs = decoder.get_inputs()
         self.past_names = [item.name for item in inputs if item.name.startswith("past_")]
         self.present_names = [name.replace("past_", "present_", 1) for name in self.past_names]
@@ -31,6 +34,8 @@ class SharedCacheBatch:
 
     def select_cache_rows(self, cache, rows):
         # Compact only when a request finishes. Ordinary steps reuse each allocation.
+        if self.device == "cuda":
+            return self.select_cuda_rows(cache, rows)
         return [np.ascontiguousarray(value[rows]) for value in cache]
 
     def run_batch(self, context, tokens, cache, padding, past):
@@ -49,7 +54,12 @@ class SharedCacheBatch:
             positions = np.broadcast_to(physical, prompt_indices.shape)
             last = lengths
             shape = (rows, self.heads, self.capacity, self.width)
-            cache = [np.zeros(shape, dtype=self.dtype) for _ in self.past_names]
+            if self.device == "cuda":
+                empty = np.zeros(shape, dtype=self.dtype)
+                cache = [ort.OrtValue.ortvalue_from_numpy(empty, "cuda", self.device_index)
+                         for _ in self.past_names]
+            else:
+                cache = [np.zeros(shape, dtype=self.dtype) for _ in self.past_names]
         else:
             positions = (past - padding)[:, None]
             prompt_indices = np.zeros((rows, 1), dtype=np.int64)
@@ -73,7 +83,8 @@ class SharedCacheBatch:
         for name, value in inputs.items():
             binding.bind_cpu_input(name, value)
         binding.bind_output("logits", "cpu")
-        buffers = [ort.OrtValue.ortvalue_from_numpy(value) for value in cache]
+        buffers = (cache if self.device == "cuda" else
+                   [ort.OrtValue.ortvalue_from_numpy(value) for value in cache])
         for past_name, present_name, buffer in zip(
                 self.past_names, self.present_names, buffers, strict=True):
             binding.bind_ortvalue_input(past_name, buffer)

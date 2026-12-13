@@ -225,7 +225,7 @@ class ONNXLLMBackend:
         self.shared_cache = True
 
     def batch_decoder(self, capacity):
-        """Use an optional local shared-cache graph for CPU greedy batches."""
+        """Use an optional local shared-cache graph for greedy batches."""
         if not self.shared_cache:
             return self
         if self.shared_decoder is None:
@@ -236,8 +236,12 @@ class ONNXLLMBackend:
                     self.graphs, SHARED_DECODER_FILENAME, "cpu", self.threads)
             else:
                 self.shared_decoder = session(self.graphs / SHARED_DECODER_FILENAME,
-                                              "cpu", options(self.threads), self.arena)
-        return SharedCacheBatch(self.shared_decoder, capacity)
+                                              self.device, options(self.threads), self.arena,
+                                              self.device_index)
+        return SharedCacheBatch(
+            self.shared_decoder, capacity, device=self.device, device_index=self.device_index or 0,
+            select_cuda_rows=self._select_cuda_cache_rows,
+        )
 
     def _initialize_unified(self, *, batch_request=False):
         if self.shared_decoder is not None:
@@ -340,6 +344,9 @@ class ONNXLLMBackend:
         """Keep unfinished requests in their current memory domain."""
         if not self.bound:
             return [value[rows] for value in cache]
+        return self._select_cuda_cache_rows(cache, rows)
+
+    def _select_cuda_cache_rows(self, cache, rows):
         if self.cache_gather is None:
             precision = "fp16" if cache[0].data_type() == "tensor(float16)" else "fp32"
             path = Path(__file__).resolve().parents[1] / "assets" / f"llm_cache_gather_{precision}.onnx"

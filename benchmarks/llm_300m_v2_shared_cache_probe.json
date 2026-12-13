@@ -203,5 +203,157 @@
         ]
       }
     ]
+  },
+  "cuda_probes": {
+    "protocol": "Growing and shared caches both stay on-device. Profiling checks CUDA attention during prefill and the first decoding step. Decode medians exclude those profiled calls. The same tokens are fed to both decoders, and greedy tokens are checked exactly at every step. Cache entries are compared at prefill and at the end.",
+    "runs": [
+      {
+        "device": "cuda",
+        "onnxruntime": "1.23.2",
+        "threads": 4,
+        "prefix_lengths": [
+          217,
+          277
+        ],
+        "padding": "right",
+        "token_checks_matched": 32,
+        "max_abs_logit_difference": 0.015625,
+        "logits_checked": 329216,
+        "logits_outside_strict_tolerance": 0,
+        "reference_prefill_seconds": 0.28134524496272206,
+        "shared_prefill_seconds": 0.019902864936739206,
+        "reference_decode_median_seconds": 0.007317995477933437,
+        "shared_decode_median_seconds": 0.005958736059255898,
+        "timed_decode_steps": 14,
+        "reference_cache_bytes_after_prefill": 109314048,
+        "reference_cache_bytes_at_end": 115212288,
+        "static_capacity_positions": 293,
+        "cache_dtype": "float16",
+        "static_cache_bytes": 115212288
+      },
+      {
+        "device": "cuda",
+        "onnxruntime": "1.23.2",
+        "threads": 4,
+        "prefix_lengths": [
+          750,
+          1502
+        ],
+        "padding": "right",
+        "token_checks_matched": 64,
+        "max_abs_logit_difference": 0.015625,
+        "logits_checked": 658432,
+        "logits_outside_strict_tolerance": 2,
+        "reference_prefill_seconds": 0.45454083499498665,
+        "shared_prefill_seconds": 0.07942449708934873,
+        "reference_decode_median_seconds": 0.013495433959178627,
+        "shared_decode_median_seconds": 0.0071447500376962125,
+        "timed_decode_steps": 30,
+        "reference_cache_bytes_after_prefill": 591003648,
+        "reference_cache_bytes_at_end": 603193344,
+        "static_capacity_positions": 1534,
+        "cache_dtype": "float16",
+        "static_cache_bytes": 603193344
+      }
+    ]
+  },
+  "cuda_runtime_speech_parity": {
+    "revision": "733a90f4b083ddc45a80235fba9491897e51f292",
+    "precision": "fp16",
+    "clips": [
+      "ckb_iq_10408759303206727468.flac",
+      "en_us_10233995782544396174.flac",
+      "tr_tr_10147164563742619338.flac"
+    ],
+    "token_budgets": [
+      3,
+      32,
+      64
+    ],
+    "language": "eng_Latn",
+    "warm_repeats": 3,
+    "runs": [
+      {
+        "low_memory": false,
+        "shared_cache": false,
+        "seconds": 0.4806958850240335,
+        "samples_seconds": [
+          0.4862712901085615,
+          0.47782373696099967,
+          0.4806958850240335
+        ],
+        "stop_reasons": [
+          "max_new_tokens",
+          "max_new_tokens",
+          "eos"
+        ],
+        "token_counts": [
+          3,
+          32,
+          53
+        ]
+      },
+      {
+        "low_memory": false,
+        "shared_cache": true,
+        "seconds": 0.427594171022065,
+        "samples_seconds": [
+          0.4364316409919411,
+          0.42367163207381964,
+          0.427594171022065
+        ],
+        "stop_reasons": [
+          "max_new_tokens",
+          "max_new_tokens",
+          "eos"
+        ],
+        "token_counts": [
+          3,
+          32,
+          53
+        ]
+      },
+      {
+        "low_memory": true,
+        "shared_cache": false,
+        "seconds": 5.361576468101703,
+        "samples_seconds": [
+          5.927555422997102,
+          5.204122148104943,
+          5.361576468101703
+        ],
+        "stop_reasons": [
+          "max_new_tokens",
+          "max_new_tokens",
+          "eos"
+        ],
+        "token_counts": [
+          3,
+          32,
+          53
+        ]
+      },
+      {
+        "low_memory": true,
+        "shared_cache": true,
+        "seconds": 3.135766964056529,
+        "samples_seconds": [
+          3.2188907430972904,
+          3.107308694976382,
+          3.135766964056529
+        ],
+        "stop_reasons": [
+          "max_new_tokens",
+          "max_new_tokens",
+          "eos"
+        ],
+        "token_counts": [
+          3,
+          32,
+          53
+        ]
+      }
+    ],
+    "tokens_and_stop_reasons_match": true
   }
 }

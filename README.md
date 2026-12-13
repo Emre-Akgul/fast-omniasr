@@ -250,7 +250,7 @@ prefix, the cache after 48 forced steps used 291 MiB, down from 582 MiB, and med
 step time fell from 13.51 to 12.23 ms. See the
 [benchmark results](benchmarks/llm_300m_v2_batched_decoding.json).
 
-For an experimental in-place KV cache on CPU, generate a local companion graph
+For an experimental in-place KV cache, generate a local companion graph
 beside the FP32 bundle's weights or in its `fp16/` directory. Load that directory with the experimental option
 and use `transcribe_batch` for greedy decoding.
 
@@ -264,7 +264,8 @@ with OmniASRLLM("/path/to/local/bundle", backend="onnx", shared_cache=True) as m
 ```
 
 For FP16, pass `/path/to/local/bundle/fp16` to the export tool and set
-`precision="fp16"` when loading the model. The shared graph preallocates each cache
+`precision="fp16"` when loading the model. FP16 also supports `device="cuda"`,
+with buffers kept on the device between decoder steps. The shared graph preallocates each cache
 for the longest requested prefix plus its
 token budget. Keep budgets close to expected output lengths to limit memory.
 [Shared-cache benchmark](benchmarks/llm_300m_v2_shared_cache_probe.json).

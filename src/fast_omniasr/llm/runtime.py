@@ -210,7 +210,7 @@ class OmniASRLLM:
         rejects both rather than silently ignoring them. `cached` selects the TorchScript
         baseline's decoder; the ONNX backend always decodes with an explicit KV cache.
         `shared_cache=True` enables the experimental local shared-cache graph for
-        greedy FP32 and FP16 ONNX batches on CPU."""
+        greedy ONNX batches on CPU (FP32 or FP16) or CUDA (FP16)."""
         self.closed = False
         self._lock = threading.Lock()
         self._language_lock = threading.Lock()
@@ -221,9 +221,9 @@ class OmniASRLLM:
         check_flag("low_memory", low_memory)
         check_flag("cached", cached)
         check_flag("shared_cache", shared_cache)
-        if shared_cache and ((backend, device) != ("onnx", "cpu")
-                             or precision not in ("fp32", "fp16")):
-            raise ValueError("shared_cache requires the FP32 or FP16 ONNX backend on CPU")
+        if shared_cache and (backend, device, precision) not in (
+                ("onnx", "cpu", "fp32"), ("onnx", "cpu", "fp16"), ("onnx", "cuda", "fp16")):
+            raise ValueError("shared_cache requires ONNX with FP32/FP16 on CPU or FP16 on CUDA")
         if backend == "onnx":
             threads = resolve_threads(threads)
         else:

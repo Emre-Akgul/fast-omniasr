@@ -44,7 +44,7 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/python" -m pip install -e ".[dev,cuda,tensorrt,hub,resample]" \
-            "$TENSORRT_REQUIREMENT" pynvml
+            "$TENSORRT_REQUIREMENT" pynvml "onnx>=1.17,<2"
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: Runtime versions
         run: >-
@@ -56,3 +56,5 @@ jobs:
       - name: TensorRT engines on the FLEURS fixtures and edge cases
         if: success() || failure()
         run: python -m pytest tests/integration/test_tensorrt_fleurs.py -v -rs
+      - name: Shared KV cache FP16 speech parity
+        run: python -m pytest tests/integration/test_llm_shared_cache_real.py -v -rs
