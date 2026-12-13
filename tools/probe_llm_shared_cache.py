@@ -324,13 +324,10 @@ if __name__ == "__main__":
     parser.add_argument("--right-padded", action="store_true")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--export-shared", action="store_true",
-                        help="Generate a local FP32 CPU decoder_shared.onnx and exit")
+                        help="Generate a local CPU decoder_shared.onnx beside the source graph and exit")
     args = parser.parse_args()
     if args.export_shared:
         source = args.directory / "decoder_batched.onnx"
-        signature = onnx.load(source, load_external_data=False).graph.input
-        if signature[2].type.tensor_type.elem_type != TensorProto.FLOAT:
-            parser.error("--export-shared requires an FP32 batched decoder")
         with temporary_graph(args.directory) as temporary:
             export(source, temporary, right_padded=True)
             os.link(temporary, args.directory / SHARED_DECODER_FILENAME)

@@ -219,20 +219,24 @@ class ONNXLLMBackend:
         return context
 
     def enable_shared_cache(self):
-        path = self.directory / SHARED_DECODER_FILENAME
+        path = self.graphs / SHARED_DECODER_FILENAME
         if not self.batched or not path.is_file():
             raise ValueError(f"shared_cache needs decoder_batched.onnx and {path.name}")
         self.shared_cache = True
 
     def batch_decoder(self, capacity):
-        """Use an optional local shared-cache graph for FP32 greedy batches."""
+        """Use an optional local shared-cache graph for CPU greedy batches."""
         if not self.shared_cache:
             return self
         if self.shared_decoder is None:
             self.decoder = None
             self.keepalive = []
-            self.shared_decoder, self.keepalive = decoder_session(
-                self.directory, SHARED_DECODER_FILENAME, "cpu", self.threads)
+            if self.precision == "fp32":
+                self.shared_decoder, self.keepalive = decoder_session(
+                    self.graphs, SHARED_DECODER_FILENAME, "cpu", self.threads)
+            else:
+                self.shared_decoder = session(self.graphs / SHARED_DECODER_FILENAME,
+                                              "cpu", options(self.threads), self.arena)
         return SharedCacheBatch(self.shared_decoder, capacity)
 
     def _initialize_unified(self, *, batch_request=False):

@@ -251,7 +251,7 @@ step time fell from 13.51 to 12.23 ms. See the
 [benchmark results](benchmarks/llm_300m_v2_batched_decoding.json).
 
 For an experimental in-place KV cache on CPU, generate a local companion graph
-beside the FP32 bundle's weights. Load that directory with the experimental option
+beside the FP32 bundle's weights or in its `fp16/` directory. Load that directory with the experimental option
 and use `transcribe_batch` for greedy decoding.
 
 ```bash
@@ -263,7 +263,9 @@ with OmniASRLLM("/path/to/local/bundle", backend="onnx", shared_cache=True) as m
     results = model.transcribe_batch(["short.wav", "long.wav"], max_new_tokens=[32, 128])
 ```
 
-The shared graph preallocates each cache for the longest requested prefix plus its
+For FP16, pass `/path/to/local/bundle/fp16` to the export tool and set
+`precision="fp16"` when loading the model. The shared graph preallocates each cache
+for the longest requested prefix plus its
 token budget. Keep budgets close to expected output lengths to limit memory.
 [Shared-cache benchmark](benchmarks/llm_300m_v2_shared_cache_probe.json).
 

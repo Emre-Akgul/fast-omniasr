@@ -1,4 +1,4 @@
-"""Experimental FP32 batch decoding with caller-owned ONNX Runtime K/V buffers."""
+"""Experimental CPU batch decoding with caller-owned ONNX Runtime K/V buffers."""
 
 import numpy as np
 import onnxruntime as ort
@@ -20,6 +20,13 @@ class SharedCacheBatch:
         if ([item.name for item in inputs] != expected or not self.past_names or
                 [item.name for item in decoder.get_outputs()] != ["logits", *self.present_names]):
             raise ValueError("Invalid ONNX shared-cache decoder contract")
+        cache_types = {item.type for item in inputs[2:2 + len(self.past_names)]}
+        if cache_types == {"tensor(float16)"}:
+            self.dtype = np.float16
+        elif cache_types == {"tensor(float)"}:
+            self.dtype = np.float32
+        else:
+            raise ValueError("Invalid ONNX shared-cache decoder cache type")
         self.heads, self.width = inputs[2].shape[1], inputs[2].shape[3]
 
     def select_cache_rows(self, cache, rows):
@@ -42,7 +49,7 @@ class SharedCacheBatch:
             positions = np.broadcast_to(physical, prompt_indices.shape)
             last = lengths
             shape = (rows, self.heads, self.capacity, self.width)
-            cache = [np.zeros(shape, dtype=np.float32) for _ in self.past_names]
+            cache = [np.zeros(shape, dtype=self.dtype) for _ in self.past_names]
         else:
             positions = (past - padding)[:, None]
             prompt_indices = np.zeros((rows, 1), dtype=np.int64)

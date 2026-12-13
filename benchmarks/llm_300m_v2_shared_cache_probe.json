@@ -159,5 +159,49 @@
       }
     ],
     "precision": "fp32"
+  },
+  "runtime_fp16_speech_parity": {
+    "precision": "fp16",
+    "clips": [
+      "en_us_10233995782544396174.flac",
+      "tr_tr_10147164563742619338.flac"
+    ],
+    "language": "eng_Latn",
+    "timing": "One cold end-to-end batch call in each configuration, including lazy session creation.",
+    "tokens_and_stop_reasons_match": true,
+    "measurements": [
+      {
+        "shared_cache": false,
+        "seconds": 24.191108763000102,
+        "budgets": [
+          3,
+          32
+        ],
+        "token_counts": [
+          3,
+          32
+        ],
+        "stop_reasons": [
+          "max_new_tokens",
+          "max_new_tokens"
+        ]
+      },
+      {
+        "shared_cache": true,
+        "seconds": 21.43448936599998,
+        "budgets": [
+          3,
+          32
+        ],
+        "token_counts": [
+          3,
+          32
+        ],
+        "stop_reasons": [
+          "max_new_tokens",
+          "max_new_tokens"
+        ]
+      }
+    ]
   }
 }
