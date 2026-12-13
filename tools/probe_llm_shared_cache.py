@@ -1,0 +1,184 @@
+"""Compare FP32 batched decoder outputs with an experimental shared K/V buffer."""
+
+import argparse
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import onnx
+import onnxruntime as ort
+from onnx import TensorProto, helper, numpy_helper
+
+from fast_omniasr.llm.onnx_backend import _decoder_options
+
+
+def export(source, output):
+    model = onnx.load(source, load_external_data=False)
+    graph = model.graph
+    inputs = {value.name: value for value in graph.input}
+    if not {"context", "tokens", "key_padding", "position_ids"} <= inputs.keys():
+        raise ValueError("Expected a published batched decoder")
+    cache = [value for value in graph.input if value.name.startswith("past_")]
+    if not cache or any(value.type.tensor_type.elem_type != TensorProto.FLOAT for value in cache):
+        raise ValueError("Expected an FP32 cache")
+    heads = cache[0].type.tensor_type.shape.dim[2].dim_value
+    producers = {out: node for node in graph.node for out in node.output}
+    layers = [node for node in graph.node if node.op_type == "Softmax"]
+    if len(cache) != 2 * len(layers):
+        raise ValueError("Expected one attention operation per K/V pair")
+
+    def producer(name, op):
+        node = producers[name]
+        if node.op_type != op:
+            raise ValueError(f"Expected {op} producing {name}, found {node.op_type}")
+        return node
+
+    attend = {node.input[0]: node for node in graph.node if node.op_type == "MatMul"}
+    transposes = {node.input[0]: node for node in graph.node if node.op_type == "Transpose"}
+    reshapes = {node.input[0]: node for node in graph.node if node.op_type == "Reshape"}
+    replacements = {}
+    for i, softmax in enumerate(layers):
+        # Recover the three tensors just before the batched export transposes them
+        # for attention. Q and K already have rotary positions applied.
+        score = producer(softmax.input[0], "Where")
+        scaled = producer(score.input[2], "Mul")
+        dot = producer(scaled.input[0], "MatMul")
+        query = producer(dot.input[0], "Transpose").input[0]
+        attention = attend[softmax.output[0]]
+        reshape = reshapes[transposes[attention.output[0]].output[0]]
+        joins = [producer(producer(name, "Transpose").input[0], "Concat")
+                 for name in (dot.input[1], attention.input[1])]
+        past = [f"past_{kind}_{i}" for kind in ("key", "value")]
+        if [join.input[0] for join in joins] != past:
+            raise ValueError(f"Unexpected cache order in decoder layer {i}")
+        qkv = [f"shared_{kind}_{i}" for kind in ("q", "k", "v")]
+        nodes = [helper.make_node("Reshape", [value, "shared_qkv_shape"], [name])
+                 for value, name in zip([query, *(join.input[1] for join in joins)], qkv)]
+        nodes.append(helper.make_node(
+            "GroupQueryAttention", [*qkv, *past, "sequence_ends", "total_length", "", "", "",
+                                    "padding_bias"],
+            [reshape.output[0], f"present_key_{i}", f"present_value_{i}"],
+            domain="com.microsoft", num_heads=heads, kv_num_heads=heads,
+        ))
+        replacements[reshape.output[0]] = nodes
+
+    nodes = {}
+    for node in graph.node:
+        if node.output[0] in replacements:
+            for replacement in replacements[node.output[0]]:
+                nodes.update((out, replacement) for out in replacement.output)
+        else:
+            nodes.update((out, node) for out in node.output)
+    needed = set()
+    ordered = []
+
+    def visit(name):
+        if name in needed:
+            return
+        needed.add(name)
+        if name in nodes:
+            node = nodes[name]
+            needed.update(node.output)
+            for arg in node.input:
+                visit(arg)
+            ordered.append(node)
+
+    for value in graph.output:
+        visit(value.name)
+    del graph.node[:]
+    graph.node.extend(ordered)
+    constants = [value for value in graph.initializer if value.name in needed]
+    del graph.initializer[:]
+    graph.initializer.extend(constants)
+    graph.initializer.append(numpy_helper.from_array(np.array([0, 0, -1], np.int64),
+                                                     "shared_qkv_shape"))
+    args = [value for value in graph.input if value.name in needed]
+    del graph.input[:]
+    graph.input.extend(args)
+    graph.input.extend([
+        helper.make_tensor_value_info("sequence_ends", TensorProto.INT32, ["batch"]),
+        helper.make_tensor_value_info("total_length", TensorProto.INT32, []),
+        helper.make_tensor_value_info("padding_bias", TensorProto.FLOAT,
+                                      ["batch", 1, "query", "total"]),
+    ])
+    for value in [*graph.input, *graph.output]:
+        if value.name.startswith(("past_", "present_")):
+            dims = value.type.tensor_type.shape.dim
+            dims[1].dim_value = heads
+            dims[2].dim_param = "capacity"
+    graph.ClearField("value_info")
+    if not any(opset.domain == "com.microsoft" for opset in model.opset_import):
+        model.opset_import.append(helper.make_opsetid("com.microsoft", 1))
+    onnx.save(model, output)
+
+
+def compare(directory, steps):
+    source = directory / "decoder_batched.onnx"
+    # Keep external-data paths relative to the same weight directory.
+    with tempfile.NamedTemporaryFile(suffix=".onnx", dir=directory) as temporary:
+        output = Path(temporary.name)
+        export(source, output)
+        opts, _keepalive = _decoder_options(directory)
+        reference = ort.InferenceSession(str(source), opts, providers=["CPUExecutionProvider"])
+        experiment = ort.InferenceSession(str(output), opts, providers=["CPUExecutionProvider"])
+        cache_names = [value.name for value in reference.get_inputs()
+                       if value.name.startswith("past_")]
+        _, _, heads, width = reference.get_inputs()[2].shape
+        hidden = reference.get_inputs()[0].shape[-1]
+        lengths = np.array([11, 17])
+        prefix = int(max(lengths))
+        capacity = prefix + steps
+        offsets = prefix - lengths
+        rng = np.random.default_rng(9)
+        context = rng.normal(size=(2, prefix, hidden)).astype(np.float32)
+        context[0, :offsets[0]] = 0
+        token = np.zeros((2, 1), np.int64)
+        initial = [np.empty((2, 0, heads, width), np.float32) for _ in cache_names]
+        buffers = [ort.OrtValue.ortvalue_from_shape_and_type((2, heads, capacity, width),
+                                                            np.float32) for _ in cache_names]
+        for buffer in buffers:
+            buffer.update_inplace(np.zeros((2, heads, capacity, width), dtype=np.float32))
+        worst = 0.0
+        for step in range(steps):
+            past = 0 if not step else prefix + step
+            total = prefix + step + 1
+            queries = np.arange(past, total)
+            keys = np.arange(total)
+            padding = (keys < offsets[:, None])[:, None, None, :]
+            positions = np.maximum(queries - offsets[:, None], 0)
+            inputs = {"context": context, "tokens": token, "position_ids": positions}
+            expected, *initial = reference.run(
+                None, {**inputs, "key_padding": padding, **dict(zip(cache_names, initial, strict=True))})
+            io = experiment.io_binding()
+            io.bind_output("logits", "cpu")
+            bias = np.where(padding & (queries[:, None] != keys), -np.inf, 0).astype(np.float32)
+            for name, value in {**inputs, "padding_bias": bias,
+                                "sequence_ends": np.full(2, total - 1, np.int32),
+                                "total_length": np.array(total, np.int32)}.items():
+                io.bind_cpu_input(name, np.ascontiguousarray(value) if value.ndim else value)
+            for name, buffer in zip(cache_names, buffers, strict=True):
+                io.bind_ortvalue_input(name, buffer)
+                io.bind_ortvalue_output(name.replace("past_", "present_"), buffer)
+            experiment.run_with_iobinding(io)
+            result = io.get_outputs()
+            for actual, buffer, wanted in zip(result[1:], buffers, initial, strict=True):
+                assert actual.data_ptr() == buffer.data_ptr()
+                np.testing.assert_allclose(actual.numpy()[:, :, :total].transpose(0, 2, 1, 3),
+                                           wanted, rtol=1e-3, atol=5e-4)
+            logits = result[0].numpy()
+            worst = max(worst, float(np.max(np.abs(logits - expected))))
+            np.testing.assert_allclose(logits, expected, rtol=1e-3, atol=5e-4)
+            np.testing.assert_array_equal(logits.argmax(axis=1), expected.argmax(axis=1))
+            token = expected.argmax(axis=1)[:, None]
+            context = context[:, :0]
+        print(f"{2 * steps} token checks matched. Maximum absolute logit difference {worst:.6g}.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--steps", type=int, default=8)
+    args = parser.parse_args()
+    if args.steps < 1:
+        parser.error("--steps must be positive")
+    compare(args.directory, args.steps)
