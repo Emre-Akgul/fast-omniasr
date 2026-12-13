@@ -321,7 +321,7 @@ def _load_options(parser) -> None:
     parser.add_argument("--backend", choices=("onnx", "tensorrt"), help="CTC only; default: onnx")
     parser.add_argument("--device", choices=("cpu", "cuda"))
     parser.add_argument("--device-index", type=int, help="GPU number for --device cuda")
-    parser.add_argument("--precision", help="fp32, fp16, bf16 or, on TensorRT, mixed")
+    parser.add_argument("--precision", help="fp32, fp16, bf16, int8 (CTC ONNX on CPU), or mixed (TensorRT)")
     parser.add_argument("--threads", type=int, help="CPU threads")
     parser.add_argument("--low-memory", action="store_true",
                         help="LLM only: load one session at a time")

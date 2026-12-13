@@ -40,7 +40,12 @@ def test_unknown_backend_rejected_before_any_download():
 
 def test_onnx_backend_rejects_unknown_precision_before_any_download():
     with pytest.raises(ValueError, match="precision must be one of fp32, fp16, bf16"):
-        OmniASR.from_pretrained("EmreAkgul/omniASR-CTC-300M-v2-ONNX", backend="onnx", precision="int8")
+        OmniASR.from_pretrained("EmreAkgul/omniASR-CTC-300M-v2-ONNX", backend="onnx", precision="int7")
+
+
+def test_onnx_backend_rejects_int8_on_cuda_before_any_download():
+    with pytest.raises(ValueError, match="requires device='cpu'"):
+        OmniASR.from_pretrained("o/r", precision="int8", device="cuda")
 
 
 def test_onnx_backend_rejects_bf16_on_cpu_before_any_download():
@@ -48,10 +53,12 @@ def test_onnx_backend_rejects_bf16_on_cpu_before_any_download():
         OmniASR.from_pretrained("EmreAkgul/omniASR-CTC-300M-v2-ONNX", backend="onnx", precision="bf16")
 
 
-def test_onnx_fp16_downloads_only_its_variant(monkeypatch, tmp_path):
+@pytest.mark.parametrize("precision", ["fp16", "int8"])
+def test_onnx_downloads_only_its_variant(monkeypatch, tmp_path, precision):
     remote = tmp_path / "remote"
     files = ["model.onnx", "model.onnx.data", "tokenizer.model", "fp16/model.onnx",
-             "fp16/model.onnx.data", "bf16/model.onnx", "bf16/model.onnx.data"]
+             "fp16/model.onnx.data", "bf16/model.onnx", "bf16/model.onnx.data",
+             "int8/model.onnx", "int8/model.onnx.data"]
     entries = {}
     for name in files:
         content = onnx_bytes.graph_file(name, files)
@@ -75,11 +82,12 @@ def test_onnx_fp16_downloads_only_its_variant(monkeypatch, tmp_path):
         model=args[0], **kwargs
     ))
     OmniASR.from_pretrained(
-        "EmreAkgul/omniASR-CTC-300M-v2-ONNX", precision="fp16", cache_dir=tmp_path / "cache"
+        "EmreAkgul/omniASR-CTC-300M-v2-ONNX", precision=precision, cache_dir=tmp_path / "cache"
     )
-    assert sorted(fetched) == ["config.json", "fp16/model.onnx", "fp16/model.onnx.data", "tokenizer.model"]
-    assert loaded["model"].parts[-2:] == ("fp16", "model.onnx")
-    assert loaded["precision"] == "fp16"
+    assert sorted(fetched) == ["config.json", f"{precision}/model.onnx",
+                               f"{precision}/model.onnx.data", "tokenizer.model"]
+    assert loaded["model"].parts[-2:] == (precision, "model.onnx")
+    assert loaded["precision"] == precision
 
 
 @pytest.mark.parametrize("parameter", ["min_samples", "opt_samples", "max_samples"])

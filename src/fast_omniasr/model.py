@@ -386,8 +386,9 @@ class OmniASR:
         `build_options` (TensorRTBuildOptions) tunes the engine build: workspace size,
         optimization level and a reusable timing cache. Non-default options are part of the key.
 
-        `backend="onnx"` accepts precision "fp32" (default), "fp16" or "bf16": the half
-        variants keep MatMul weights in half precision. Only the chosen graph, the
+        `backend="onnx"` accepts precision "fp32" (default), "fp16", "bf16", or "int8"
+        when available in the model repository. INT8 uses dynamic quantization on CPU.
+        The half variants keep MatMul weights in half precision. Only the chosen graph, the
         external-data files it references and the tokenizer are downloaded. bf16 needs
         device="cuda" and an Ampere+ GPU.
 
@@ -401,7 +402,7 @@ class OmniASR:
         check_device_index(device_index, resolved_device)
         from .precision import check_precision
         if backend == "onnx":
-            precision = check_precision(precision or "fp32", resolved_device)
+            precision = check_precision(precision or "fp32", resolved_device, ctc=True)
         if backend == "onnx" and any(
             value is not None for value in (min_samples, opt_samples, max_samples)
         ):

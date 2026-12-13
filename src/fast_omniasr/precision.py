@@ -9,9 +9,12 @@ shares the tokenizer and other non-graph assets at the top level.
 PRECISIONS = ("fp32", "fp16", "bf16")
 
 
-def check_precision(precision: str, device: str) -> str:
-    if precision not in PRECISIONS:
-        raise ValueError(f"precision must be one of {', '.join(PRECISIONS)}")
+def check_precision(precision: str, device: str, *, ctc: bool = False) -> str:
+    allowed = (*PRECISIONS, "int8") if ctc else PRECISIONS
+    if precision not in allowed:
+        raise ValueError(f"precision must be one of {', '.join(allowed)}")
+    if precision == "int8" and device != "cpu":
+        raise ValueError("precision='int8' requires device='cpu' for CTC ONNX inference")
     if precision == "bf16" and device == "cpu":
         raise ValueError(
             "precision='bf16' needs device='cuda': ONNX Runtime's CPU provider has no bf16 "

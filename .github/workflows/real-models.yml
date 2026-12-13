@@ -8,6 +8,11 @@ name: Real-model CPU validation
 # demand, and on PRs that change this validation or the runtime code it exercises.
 on:
   workflow_dispatch:
+    inputs:
+      ctc_int8_revision:
+        description: "Published CTC INT8 revision to validate"
+        required: false
+        type: string
   schedule:
     - cron: "0 4 * * 1"
   release:
@@ -52,6 +57,7 @@ jobs:
     timeout-minutes: 90
     env:
       OMNIASR_REAL_MODELS: "1"
+      OMNIASR_CTC_INT8_REVISION: ${{ inputs.ctc_int8_revision || vars.OMNIASR_CTC_INT8_REVISION }}
       HF_HUB_DISABLE_PROGRESS_BARS: "1"
     steps:
       - name: Free disk space for the model downloads
