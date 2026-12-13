@@ -9,8 +9,16 @@ from pathlib import Path
 
 import numpy as np
 
-from ..audio import DEFAULT_CHUNK_LENGTH, load_audio, prepare_audio, prepare_chunks
-from ..options import check_device, check_device_index, check_flag, resolve_threads
+from ..audio import DEFAULT_CHUNK_LENGTH, load_audio, prepare_chunks, prepare_transcription_audio
+from ..options import (
+    check_batch_size,
+    check_beam_size,
+    check_device,
+    check_device_index,
+    check_flag,
+    check_positive_integer,
+    resolve_threads,
+)
 from ..precision import check_precision
 from ..tokenizer import Tokenizer
 
@@ -69,11 +77,6 @@ def _bf16_near_tie(logits, generated, penalty):
     _, exponent = math.frexp(float(max(abs(first), abs(second))))
     return first - second <= math.ldexp(1.0, exponent - 7)
 
-
-def _check_beam_size(beam_size) -> int:
-    if not isinstance(beam_size, int) or isinstance(beam_size, bool) or beam_size < 1:
-        raise ValueError(f"beam_size must be a positive integer, got {beam_size!r}")
-    return beam_size
 
 
 def _log_probs(logits, generated, penalty) -> np.ndarray:
@@ -440,7 +443,7 @@ class OmniASRLLM:
         waveform = (
             load_audio(audio, convert_audio=convert_audio)
             if isinstance(audio, (str, Path))
-            else prepare_audio(audio, sample_rate, convert_audio=convert_audio)
+            else prepare_transcription_audio(audio, sample_rate, convert_audio=convert_audio)
         )
         if waveform.shape[1] > 30 * 16000:
             raise ValueError("This runtime supports clips of at most 30 seconds")
@@ -449,43 +452,71 @@ class OmniASRLLM:
                             beam_size, length_norm)
 
     def transcribe_batch(self, audios, *, sample_rate=16000, max_new_tokens=512,
-                         lang=None, convert_audio=False, repetition_penalty=1):
+                         lang=None, convert_audio=False, repetition_penalty=1, batch_size=None):
         """Greedy-decode clips in input order with a shared or per-clip token budget.
 
         Updated ONNX bundles batch the decoder across unequal audio lengths.
-        BF16, legacy bundles and Torch models process the clips sequentially.
+        An optional batch_size limits the number of decoder rows, grouping clips
+        of similar duration. BF16, legacy bundles and Torch models process clips sequentially.
         """
+        if self.closed:
+            raise RuntimeError("This OmniASRLLM model is closed")
+        if batch_size is not None:
+            batch_size = check_batch_size(batch_size)
+        check_flag("convert_audio", convert_audio)
+        penalty = _check_repetition_penalty(repetition_penalty)
+        if isinstance(audios, (str, Path, np.ndarray)):
+            raise TypeError("Expected an iterable of clips. Wrap a single path or waveform in a list.")
         clips = list(audios)
-        limits = (list(max_new_tokens) if isinstance(max_new_tokens, (tuple, list))
-                  else [max_new_tokens] * len(clips))
-        if len(limits) != len(clips):
-            raise ValueError("Expected one max_new_tokens value per clip")
-        if not clips:
-            return []
-        if not self._use_batched_decoder():
-            return [self.transcribe(clip, sample_rate=sample_rate, max_new_tokens=limit,
-                                    lang=lang, convert_audio=convert_audio,
-                                    repetition_penalty=repetition_penalty)
-                    for clip, limit in zip(clips, limits)]
-        for limit in limits:
-            self._check_request(limit, repetition_penalty, 1, False)
-        self._warn_without_language(lang)
+        if isinstance(max_new_tokens, np.ndarray):
+            if max_new_tokens.ndim != 1 or max_new_tokens.dtype.kind not in "iu":
+                raise ValueError("max_new_tokens must be a one-dimensional integer array")
+            max_new_tokens = max_new_tokens.tolist()
+        if isinstance(max_new_tokens, (tuple, list)):
+            if len(max_new_tokens) != len(clips):
+                raise ValueError("Expected one max_new_tokens value per clip")
+            limits = [self._check_request(limit, penalty)[0] for limit in max_new_tokens]
+        else:
+            limit, _, _ = self._check_request(max_new_tokens, penalty)
+            limits = [limit] * len(clips)
         language = self._language(lang)
+        waveforms = []
+        for index, clip in enumerate(clips):
+            try:
+                audio = (load_audio(clip, convert_audio=convert_audio)
+                         if isinstance(clip, (str, Path))
+                         else prepare_transcription_audio(clip, sample_rate, convert_audio=convert_audio))
+                if audio.shape[1] > 30 * 16000:
+                    raise ValueError("This runtime supports clips of at most 30 seconds")
+            except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid audio at index {index}: {exc}") from exc
+            waveforms.append(audio)
+        if not waveforms:
+            return []
+        self._warn_without_language(lang)
+        if not self._use_batched_decoder():
+            return [self._decode(audio, limit, language, penalty)
+                    for audio, limit in zip(waveforms, limits, strict=True)]
         with self._ensure_lock("_lock"):
             if self.closed:
                 raise RuntimeError("This OmniASRLLM model is closed")
-            contexts = []
-            for clip in clips:
-                audio = (load_audio(clip, convert_audio=convert_audio)
-                         if isinstance(clip, (str, Path))
-                         else prepare_audio(clip, sample_rate, convert_audio=convert_audio))
-                if audio.shape[1] > 30 * 16000:
-                    raise ValueError("This runtime supports clips of at most 30 seconds")
-                ctx = self.onnx.encode(audio)
-                if language is not None:
-                    ctx[:, -1] = language
-                contexts.append(ctx[0])
-            return self._decode_batch(contexts, limits, repetition_penalty)
+            indices = list(range(len(waveforms)))
+            if batch_size is not None and batch_size < len(indices):
+                indices.sort(key=lambda i: waveforms[i].shape[1])
+            group_size = batch_size or len(indices)
+            results = [None] * len(indices)
+            for start in range(0, len(indices), group_size):
+                group = indices[start:start + group_size]
+                contexts = []
+                for index in group:
+                    ctx = self.onnx.encode(waveforms[index])
+                    if language is not None:
+                        ctx[:, -1] = language
+                    contexts.append(ctx[0])
+                decoded = self._decode_batch(contexts, [limits[i] for i in group], penalty)
+                for index, result in zip(group, decoded, strict=True):
+                    results[index] = result
+            return results
 
     def _use_batched_decoder(self) -> bool:
         return self.backend == "onnx" and self.onnx.batched and self.onnx.precision != "bf16"
@@ -545,14 +576,9 @@ class OmniASRLLM:
         if getattr(self, "closed", False):
             raise RuntimeError("This OmniASRLLM model is closed")
         repetition_penalty = _check_repetition_penalty(repetition_penalty)
-        beam_size = _check_beam_size(beam_size)
+        beam_size = check_beam_size(beam_size)
         check_flag("length_norm", length_norm)
-        if (
-            not isinstance(max_new_tokens, int)
-            or isinstance(max_new_tokens, bool)
-            or max_new_tokens < 1
-        ):
-            raise ValueError("max_new_tokens must be a positive integer")
+        max_new_tokens = check_positive_integer("max_new_tokens", max_new_tokens)
         return max_new_tokens, repetition_penalty, beam_size
 
     @staticmethod
@@ -622,7 +648,7 @@ class OmniASRLLM:
                                                  result.stop_reason))
         reasons = [chunk.stop_reason for chunk in results if chunk.stop_reason != "eos"]
         return LLMTranscription(
-            " ".join(chunk.text for chunk in results if chunk.text),
+            " ".join(text for chunk in results if (text := chunk.text.strip())),
             [token for chunk in results for token in chunk.token_ids],
             reasons[0] if reasons else "eos",
             tuple(results),

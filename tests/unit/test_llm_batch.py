@@ -44,9 +44,39 @@ def test_legacy_and_bf16_models_use_single_clip_path(batched, precision):
     model = object.__new__(OmniASRLLM)
     model.backend = "onnx"
     model.onnx = SimpleNamespace(batched=batched, precision=precision)
-    model.transcribe = lambda clip, **kw: (clip, kw["max_new_tokens"])
-    assert model.transcribe_batch(["a.wav", "b.wav"], max_new_tokens=[1, 3]) == [
-        ("a.wav", 1), ("b.wav", 3)]
+    model.closed = False
+    model._decode = lambda audio, limit, *_: (audio.shape[-1], limit)
+    with pytest.warns(UserWarning):
+        assert model.transcribe_batch([np.zeros(400), np.zeros(800)],
+                                      max_new_tokens=np.array([1, 3])) == [(400, 1), (800, 3)]
+
+
+def test_batch_validates_all_audio_before_encoding():
+    model = object.__new__(OmniASRLLM)
+    model.closed = False
+    model.backend = "onnx"
+    model.onnx = SimpleNamespace(batched=True, encode=lambda _: pytest.fail("encoded invalid batch"))
+    with pytest.raises(ValueError, match="index 1"):
+        model.transcribe_batch([np.zeros(400), np.zeros(1)])
+
+
+@pytest.mark.parametrize("audio", ["file.wav", np.zeros(400)])
+def test_batch_rejects_a_single_clip(audio):
+    model = object.__new__(OmniASRLLM)
+    model.closed = False
+    with pytest.raises(TypeError, match="Wrap a single"):
+        model.transcribe_batch(audio)
+
+
+def test_empty_batch_checks_state_and_options():
+    model = object.__new__(OmniASRLLM)
+    model.closed = False
+    with pytest.raises(ValueError, match="max_new_tokens"):
+        model.transcribe_batch([], max_new_tokens=0)
+    assert model.transcribe_batch([]) == []
+    model.closed = True
+    with pytest.raises(RuntimeError, match="closed"):
+        model.transcribe_batch([])
 
 
 def test_bf16_tie_replays_only_the_uncertain_row_from_its_unpadded_context():
@@ -68,3 +98,23 @@ def test_bf16_tie_replays_only_the_uncertain_row_from_its_unpadded_context():
     results = model._decode_batch(contexts, [1, 4], 1)
     assert calls == [((1, 1, 1), 1, 1)]
     assert [r.token_ids for r in results] == [[1], []]
+
+
+def test_batch_size_groups_similar_lengths_and_restores_order():
+    model = object.__new__(OmniASRLLM)
+    model.closed = False
+    model.backend = "onnx"
+    model.onnx = SimpleNamespace(batched=True, precision="fp32",
+                                 encode=lambda audio: np.ones((1, audio.size, 1)))
+    groups = []
+
+    def decode(contexts, limits, penalty):
+        groups.append([len(context) for context in contexts])
+        return limits
+
+    model._decode_batch = decode
+    with pytest.warns(UserWarning):
+        results = model.transcribe_batch([np.zeros(n) for n in [800, 410, 900, 400, 700]],
+                                        max_new_tokens=[1, 2, 3, 4, 5], batch_size=2)
+    assert groups == [[400, 410], [700, 800], [900]]
+    assert results == [1, 2, 3, 4, 5]

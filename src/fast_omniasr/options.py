@@ -2,6 +2,8 @@
 
 import operator
 
+import numpy as np
+
 DEVICES = ("cpu", "cuda")
 DEFAULT_THREADS = 4
 
@@ -76,15 +78,18 @@ def check_batch_size(batch_size) -> int:
     return value
 
 
-def check_beam_size(beam_size) -> int:
-    """A positive integer of any integer type (int, numpy integers); bools rejected."""
+def check_positive_integer(name, option) -> int:
     try:
-        value = None if isinstance(beam_size, bool) else operator.index(beam_size)
+        value = None if isinstance(option, (bool, np.bool_)) else operator.index(option)
     except TypeError:
         value = None
     if value is None or value < 1:
-        raise ValueError(f"beam_size must be a positive integer, got {beam_size!r}")
+        raise ValueError(f"{name} must be a positive integer, got {option!r}")
     return value
+
+
+def check_beam_size(beam_size) -> int:
+    return check_positive_integer("beam_size", beam_size)
 
 
 def resolve_threads(threads) -> int:

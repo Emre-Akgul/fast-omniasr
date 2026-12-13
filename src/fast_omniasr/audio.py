@@ -92,8 +92,23 @@ def prepare_audio(waveform: np.ndarray, sample_rate: int = SAMPLE_RATE, *,
     """Validate and normalize one clip. Strict by default: anything other than mono 16 kHz
     is rejected, so what's transcribed is exactly what was passed in. `convert_audio=True`
     first downmixes (samples, channels) audio by averaging the channels and resamples to
-    16 kHz (the `resample` extra)."""
+    16 kHz (the `resample` extra). Pass the returned float32 [1, samples] array
+    directly to clip transcription to reuse it without normalization."""
     return _normalize(_mono_16k(waveform, sample_rate, convert_audio))
+
+
+def prepare_transcription_audio(waveform, sample_rate, *, convert_audio=False):
+    """Reuse prepared audio or prepare raw audio for the clip APIs."""
+    if isinstance(waveform, np.ndarray) and waveform.ndim == 2 and waveform.shape[0] == 1:
+        check_flag("convert_audio", convert_audio)
+        if waveform.dtype != np.float32 or sample_rate != SAMPLE_RATE or convert_audio:
+            raise ValueError("Prepared audio must be float32 at 16 kHz with convert_audio=False")
+        if waveform.shape[1] < MIN_AUDIO_SAMPLES:
+            raise ValueError(f"At least {MIN_AUDIO_SAMPLES} samples are required by the feature extractor")
+        if not np.isfinite(waveform).all():
+            raise ValueError("Prepared audio contains NaN or infinity")
+        return np.ascontiguousarray(waveform)
+    return prepare_audio(waveform, sample_rate, convert_audio=convert_audio)
 
 
 def load_audio(path: str | Path, *, convert_audio: bool = False) -> np.ndarray:

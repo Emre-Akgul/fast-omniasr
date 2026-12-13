@@ -11,10 +11,11 @@ import numpy as np
 from fast_omniasr.llm import OmniASRLLM
 
 
-def measure(model, clips, language, limits, batched, repeats):
+def measure(model, clips, language, limits, batched, repeats, batch_size=None):
     def run():
         if batched:
-            return model.transcribe_batch(clips, lang=language, max_new_tokens=limits)
+            return model.transcribe_batch(clips, lang=language, max_new_tokens=limits,
+                                          batch_size=batch_size)
         return [model.transcribe(clip, lang=language, max_new_tokens=limit)
                 for clip, limit in zip(clips, limits, strict=True)]
 
@@ -67,7 +68,11 @@ def main():
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--cache-prefixes", nargs="*", type=int, default=[],
                         help="Also compare single-row cache size and step time at these prefix lengths")
+    parser.add_argument("--batch-sizes", type=int, nargs="+",
+                        help="Compare several decoder batch-size limits in one run")
     args = parser.parse_args()
+    if args.batch_sizes and min(args.batch_sizes) < 1:
+        parser.error("Batch sizes must be positive")
     if args.repeats < 1 or len(args.limits) != len(args.clips):
         parser.error("Provide a positive repeat count and one token limit per clip")
 
@@ -84,24 +89,28 @@ def main():
         baseline, serial_s = measure(model, args.clips, args.lang, args.limits, False, args.repeats)
         legacy_cache = measure_cache(model, args.cache_prefixes, args.repeats)
     with load() as model:
-        batch, batch_s = measure(model, args.clips, args.lang, args.limits, True, args.repeats)
+        measurements = []
+        for size in args.batch_sizes or [None]:
+            batch, batch_s = measure(model, args.clips, args.lang, args.limits, True,
+                                     args.repeats, size)
+            matches = [old.token_ids == new.token_ids and old.stop_reason == new.stop_reason
+                       for old, new in zip(baseline, batch, strict=True)]
+            measurements.append({"batch_size": size, "seconds": batch_s,
+                                 "clips_per_second": len(batch) / batch_s,
+                                 "token_and_stop_parity": matches})
         new_cache = measure_cache(model, args.cache_prefixes, args.repeats)
-    matches = [old.token_ids == new.token_ids and old.stop_reason == new.stop_reason
-               for old, new in zip(baseline, batch, strict=True)]
     print(json.dumps({
         "precision": args.precision,
         "clips": [clip.name for clip in args.clips],
         "limits": args.limits,
-        "token_and_stop_parity": matches,
         "serial_seconds": serial_s,
-        "batch_seconds": batch_s,
         "serial_clips_per_second": len(batch) / serial_s,
-        "batch_clips_per_second": len(batch) / batch_s,
+        "batch_measurements": measurements,
         "repeats": args.repeats,
         "original_cache": legacy_cache,
         "batched_decoder_cache": new_cache,
     }, indent=2))
-    if not all(matches):
+    if not all(all(row["token_and_stop_parity"]) for row in measurements):
         raise SystemExit(1)
 
 

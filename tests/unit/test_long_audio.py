@@ -287,3 +287,16 @@ def test_silence_with_vad_gives_empty_results():
         llm_result = model.transcribe_long(silent, vad_filter=True)
     assert (llm_result.text, llm_result.chunks, llm_result.stop_reason) == ("", (), "eos")
     assert model.onnx.waves == []  # the decoder never ran, so it can't loop on silence
+
+
+@pytest.mark.parametrize("kind", ["ctc", "llm"])
+def test_join_trims_chunk_edges_and_skips_whitespace_only_text(kind):
+    from types import SimpleNamespace
+
+    model = ctc() if kind == "ctc" else llm()
+    chunks = [" a ", "   ", " b "]
+    model.tokenizer = SimpleNamespace(decode=lambda ids: chunks[ids[0] - (1 if kind == "ctc" else 10)])
+    result = (model.transcribe_long(noise(3 * 16000), chunk_length=1)
+              if kind == "ctc" else long(model))
+    assert result.text == "a b"
+    assert [chunk.text for chunk in result.chunks] == chunks
