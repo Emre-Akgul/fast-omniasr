@@ -170,7 +170,7 @@ The clip APIs accept raw audio and normalize it once. If you already called
 `transcribe_batch` (as an item), or `OmniASRLLM.transcribe`. Use the default
 `sample_rate=16000` and `convert_audio=False`.
 
-For recordings longer than about 15 seconds, use `transcribe_long`, on `OmniASR` and `OmniASRLLM`. It cuts the audio every `chunk_length` seconds (default 15), transcribes the chunks and joins the text in order. There's no overlap handling, so a word on a cut can be damaged:
+For recordings longer than about 15 seconds, use `transcribe_long`, on `OmniASR` and `OmniASRLLM`. It cuts the audio every `chunk_length` seconds (default 15), transcribes the chunks, trims whitespace around each chunk, and joins nonempty text with a single space. The per-chunk and single-clip text retain the tokenizer output. There's no overlap handling, so a word on a cut can be damaged:
 
 ```python
 result = model.transcribe_long("meeting.wav")

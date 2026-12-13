@@ -933,3 +933,25 @@ def test_replace_gives_up_and_does_not_retry_elsewhere(monkeypatch):
     monkeypatch.setattr(hub.os, "name", "nt")
     with pytest.raises(PermissionError):
         hub._replace("a", "b", attempts=3)  # Windows: bounded, then raised
+
+
+@pytest.mark.parametrize(("content", "reason"), [
+    (None, "missing config.json"),
+    ("{", "Expecting property name"),
+    ("[]", "expected a JSON object"),
+    ("{}", "missing a files map"),
+    (json.dumps({"files": {"model.onnx": {"sha256": "x"}}}), "cached bundle is CTC"),
+])
+def test_offline_config_diagnosis(tmp_path, content, reason):
+    directory = tmp_path / "owner--repo" / "main"
+    directory.mkdir(parents=True)
+    if content is not None:
+        (directory / "config.json").write_text(content)
+    with pytest.raises(hub.LocalBundleNotFoundError) as caught:
+        hub.download_verified("owner/repo", {"encoder.onnx"}, cache_dir=tmp_path,
+                              local_files_only=True)
+    message = str(caught.value)
+    assert reason in message
+    assert ("with network access" in message) == (content is None)
+    if "cached bundle is CTC" in message:
+        assert "missing required file entries: encoder.onnx" in message

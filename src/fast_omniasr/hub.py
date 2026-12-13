@@ -141,6 +141,10 @@ def _link_or_copy(source: Path, target: Path) -> None:
         shutil.copy2(source, target)
 
 
+class _MissingRequiredEntries(ValueError):
+    """The bundle manifest does not describe the files this loader requires."""
+
+
 def _parse_config(config: dict, required, select: Callable[[str], bool] | None,
                   dependencies: bool = False) -> list[str]:
     """Validate config.json and return the files to materialize, smallest first: the
@@ -153,7 +157,7 @@ def _parse_config(config: dict, required, select: Callable[[str], bool] | None,
         required = set(required(config))
     if not required.issubset(files):
         missing = ", ".join(sorted(required - files.keys()))
-        raise ValueError(f"config.json is missing required file entries: {missing}")
+        raise _MissingRequiredEntries(f"config.json is missing required file entries: {missing}")
     for filename in files:
         if not isinstance(files[filename], dict):
             raise TypeError(f"config.json has an invalid entry for {filename}")
@@ -442,6 +446,8 @@ def _reuse_published(local_dir: Path, record: dict, required,
             return None
     try:
         config = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(config, dict):
+            return None
         wanted = _parse_config(config, required, select, dependencies)
     except (ValueError, TypeError):
         return None
@@ -461,9 +467,21 @@ def _diagnose(local_dir: Path, required, select, dependencies) -> tuple[list, li
     """(missing, damaged) file names of a cached bundle that failed reuse."""
     try:
         config = json.loads((local_dir / "config.json").read_text(encoding="utf-8"))
+        if not isinstance(config, dict):
+            raise TypeError("expected a JSON object")
         wanted = _parse_config(config, required, select, dependencies)
-    except (OSError, ValueError, TypeError):
+    except OSError:
         return ["config.json"], []
+    except (ValueError, TypeError) as exc:
+        detail = f"invalid cached config.json: {exc}"
+        if isinstance(exc, _MissingRequiredEntries):
+            files = config["files"]
+            kind = ("CTC" if "model.onnx" in files and "encoder.onnx" not in files else
+                    "LLM" if "encoder.onnx" in files and "model.onnx" not in files else None)
+            detail = f"incompatible cached config.json: {exc}"
+            if kind:
+                detail += f" (cached bundle is {kind})"
+        raise LocalBundleNotFoundError(f"{local_dir}: {detail}") from exc
     files = config["files"]
     try:
         present = [n for n in wanted if (local_dir / n).is_file()]
@@ -499,7 +517,10 @@ def _load_local(repo_id, required, revision, cache_dir, select, dependencies):
         commit = revision if revision and _COMMIT.fullmatch(revision) else None
         commit = commit or _recorded_commit(local_dir, repo_id, requested)
         record = {"repo_id": repo_id, "revision": requested, "commit": commit}
-        reusable = _reuse_published(local_dir, record, required, select, dependencies)
+        try:
+            reusable = _reuse_published(local_dir, record, required, select, dependencies)
+        except OSError:
+            reusable = None  # Diagnose unreadable files along with missing ones below.
         if reusable is not None:
             return (*reusable, Snapshot(repo_id, requested, commit, local_dir))
         missing, damaged = _diagnose(local_dir, required, select, dependencies)

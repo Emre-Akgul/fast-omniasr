@@ -291,7 +291,7 @@ class OmniASR:
         chunks = [(chunk.start, chunk.end, _to_recording(result, chunk.spans))
                   for chunk, result in zip(pieces, results, strict=True)]
         return Transcription(
-            " ".join(result.text for *_, result in chunks if result.text),
+            " ".join(text for *_, result in chunks if (text := result.text.strip())),
             tuple(token for *_, result in chunks for token in result.token_ids),
             chunks[-1][2].logits_shape if chunks else (),
             tuple(TranscriptionChunk(start, end, result.text, result.token_ids, result.words,
