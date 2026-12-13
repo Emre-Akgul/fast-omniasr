@@ -19,7 +19,8 @@ def measure(model, groups, *, batched):
     model.onnx.batched = batched
     # Warm up both paths with the same first batch. Capture only the measured pass.
     waveforms, language = groups[0]
-    model.transcribe_batch(waveforms, lang=language)
+    with patch.object(model, "_use_batched_decoder", return_value=batched):
+        model.transcribe_batch(waveforms, lang=language)
     loads, replays, results = [], [], []
     initialize = model.onnx._initialize_unified
     decode = model._decode_onnx_context
@@ -41,7 +42,8 @@ def measure(model, groups, *, batched):
             replays.append(time.perf_counter() - start)
         return result
 
-    with (patch.object(model.onnx, "_initialize_unified", track_session),
+    with (patch.object(model, "_use_batched_decoder", return_value=batched),
+          patch.object(model.onnx, "_initialize_unified", track_session),
           patch.object(model, "_decode_onnx_context", track_decode)):
         start = time.perf_counter()
         for clips, lang in groups:

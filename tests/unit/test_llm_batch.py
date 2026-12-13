@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from fast_omniasr.llm import OmniASRLLM
 
@@ -38,10 +39,11 @@ def test_finished_rows_leave_the_cache_and_results_keep_input_order():
     assert [r.stop_reason for r in results] == ["eos", "context_limit", "max_new_tokens"]
 
 
-def test_legacy_model_uses_single_clip_path():
+@pytest.mark.parametrize(("batched", "precision"), [(False, "fp32"), (True, "bf16")])
+def test_legacy_and_bf16_models_use_single_clip_path(batched, precision):
     model = object.__new__(OmniASRLLM)
     model.backend = "onnx"
-    model.onnx = SimpleNamespace(batched=False)
+    model.onnx = SimpleNamespace(batched=batched, precision=precision)
     model.transcribe = lambda clip, **kw: (clip, kw["max_new_tokens"])
     assert model.transcribe_batch(["a.wav", "b.wav"], max_new_tokens=[1, 3]) == [
         ("a.wav", 1), ("b.wav", 3)]

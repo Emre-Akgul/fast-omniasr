@@ -453,7 +453,7 @@ class OmniASRLLM:
         """Greedy-decode clips in input order with a shared or per-clip token budget.
 
         Updated ONNX bundles batch the decoder across unequal audio lengths.
-        Legacy bundles and Torch models process the clips sequentially.
+        BF16, legacy bundles and Torch models process the clips sequentially.
         """
         clips = list(audios)
         limits = (list(max_new_tokens) if isinstance(max_new_tokens, (tuple, list))
@@ -462,7 +462,7 @@ class OmniASRLLM:
             raise ValueError("Expected one max_new_tokens value per clip")
         if not clips:
             return []
-        if self.backend != "onnx" or not self.onnx.batched:
+        if not self._use_batched_decoder():
             return [self.transcribe(clip, sample_rate=sample_rate, max_new_tokens=limit,
                                     lang=lang, convert_audio=convert_audio,
                                     repetition_penalty=repetition_penalty)
@@ -486,6 +486,9 @@ class OmniASRLLM:
                     ctx[:, -1] = language
                 contexts.append(ctx[0])
             return self._decode_batch(contexts, limits, repetition_penalty)
+
+    def _use_batched_decoder(self) -> bool:
+        return self.backend == "onnx" and self.onnx.batched and self.onnx.precision != "bf16"
 
     def _decode_batch(self, contexts, limits, penalty):
         lengths = np.array([len(ctx) for ctx in contexts])
