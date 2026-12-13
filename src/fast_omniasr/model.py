@@ -1,3 +1,4 @@
+import warnings
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -17,12 +18,14 @@ from .audio import (
 from .beam_search import BeamSearchDecoder
 from .decoder import FRAME_STRIDE, FRAME_WINDOW, greedy_token_ids, greedy_tokens
 from .options import (
+    DEFAULT_BATCH_SIZE,
     check_batch_size,
     check_device,
     check_device_index,
     check_flag,
     resolve_threads,
 )
+from .results import TranscriptionChunkResult, TranscriptionResult
 from .tensorrt_builder import (
     DEFAULT_MAX_SAMPLES,
     DEFAULT_MIN_SAMPLES,
@@ -31,8 +34,6 @@ from .tensorrt_builder import (
     check_build_options,
 )
 from .tokenizer import Tokenizer, check_compatible
-
-DEFAULT_BATCH_SIZE = 4
 
 
 @dataclass(frozen=True)
@@ -44,7 +45,7 @@ class Word:
 
 
 @dataclass(frozen=True)
-class TranscriptionChunk:
+class TranscriptionChunk(TranscriptionChunkResult):
     start: float  # seconds into the recording
     end: float
     text: str
@@ -56,7 +57,7 @@ class TranscriptionChunk:
 
 
 @dataclass(frozen=True)
-class Transcription:
+class Transcription(TranscriptionResult):
     text: str
     token_ids: tuple[int, ...]
     logits_shape: tuple[int, ...]
@@ -221,37 +222,42 @@ class OmniASR:
                              words=words, token_times=times,
                              token_probabilities=probs, avg_logprob=mean)
 
-    def transcribe(self, path: AudioSource, *, convert_audio: bool = True,
+    def transcribe(self, audio: AudioSource | np.ndarray | None = None, *,
+                   sample_rate: int = SAMPLE_RATE, convert_audio: bool = True,
                    word_timestamps: bool = False,
                    decoder: BeamSearchDecoder | None = None,
-                   confidence: bool = False) -> Transcription:
-        """Transcribe a file or a binary stream. By default, downmix and resample other
-        formats first (the `resample` extra). Use `convert_audio=False` for strict input checks.
+                   confidence: bool = False,
+                   path: AudioSource | None = None) -> Transcription:
+        """Transcribe a file, binary stream, or waveform array at `sample_rate`.
+        Downmix and resample by default. Set `convert_audio=False` to require mono 16 kHz audio.
         `word_timestamps=True` also sets `.words` and `.token_times`; see docs/timestamps.md.
         Decoding is greedy unless `decoder` is a BeamSearchDecoder (beam search, optionally
         with a language model and hotwords)."""
+        if path is not None:
+            if audio is not None:
+                raise TypeError("Pass either audio or path to transcribe()")
+            warnings.warn("transcribe(path=...) is deprecated. Use transcribe(audio=...).",
+                          DeprecationWarning, stacklevel=2)
+            audio = path
+        if audio is None:
+            raise TypeError("transcribe() requires audio")
         check_flag("word_timestamps", word_timestamps)
         check_flag("confidence", confidence)
         _check_decoder(decoder)
-        return self._transcribe(load_audio(path, convert_audio=convert_audio), word_timestamps,
-                                decoder, confidence)
+        waveform = (load_audio(audio, convert_audio=convert_audio) if is_audio_source(audio)
+                    else prepare_transcription_audio(audio, sample_rate, convert_audio=convert_audio))
+        return self._transcribe(waveform, word_timestamps, decoder, confidence)
 
     def transcribe_numpy(self, waveform: np.ndarray, sample_rate: int = 16000,
                          *, convert_audio: bool = True,
                          word_timestamps: bool = False,
                          decoder: BeamSearchDecoder | None = None,
-                    confidence: bool = False) -> Transcription:
-        """Transcribe a mono 16 kHz waveform. `convert_audio=True` also takes other rates and
-        (samples, channels) arrays (the `resample` extra). Set `convert_audio=False`
-        to require mono 16 kHz audio.
-        `word_timestamps=True` also sets `.words` and `.token_times`; see docs/timestamps.md.
-        `decoder` is as for transcribe()."""
-        check_flag("word_timestamps", word_timestamps)
-        check_flag("confidence", confidence)
-        _check_decoder(decoder)
-        return self._transcribe(prepare_transcription_audio(waveform, sample_rate,
-                                              convert_audio=convert_audio), word_timestamps,
-                                decoder, confidence)
+                         confidence: bool = False) -> Transcription:
+        """Deprecated alias for `transcribe(waveform, sample_rate=sample_rate)`."""
+        warnings.warn("transcribe_numpy() is deprecated. Use transcribe(waveform, sample_rate=...).",
+                      DeprecationWarning, stacklevel=2)
+        return self.transcribe(waveform, sample_rate=sample_rate, convert_audio=convert_audio,
+                               word_timestamps=word_timestamps, decoder=decoder, confidence=confidence)
 
     def transcribe_batch(self, audios, sample_rate: int = 16000, *,
                          batch_size: int = DEFAULT_BATCH_SIZE, convert_audio: bool = True,
@@ -268,7 +274,7 @@ class OmniASR:
             raise RuntimeError("This OmniASR model is closed")
         if is_audio_source(audios) or isinstance(audios, np.ndarray):
             raise TypeError("transcribe_batch takes a list of file paths or waveforms; use "
-                            "transcribe() or transcribe_numpy() for a single clip")
+                            "transcribe() for a single clip")
         batch_size = check_batch_size(batch_size)
         check_flag("word_timestamps", word_timestamps)
         check_flag("confidence", confidence)

@@ -151,7 +151,7 @@ Or supply local assets directly (no download, no `hub` extra needed):
 
 ```python
 model = OmniASR("dynamic.onnx", "omniASR_tokenizer_written_v2.model")
-result = model.transcribe_numpy(waveform, sample_rate=16000)  # or from a NumPy waveform
+result = model.transcribe(waveform, sample_rate=16000)  # or from a NumPy waveform
 ```
 
 Input audio is downmixed to mono and resampled to 16 kHz by default. Install
@@ -162,7 +162,7 @@ At least 400 samples are required after conversion.
 
 ```python
 result = model.transcribe("call-44khz-stereo.m4a")
-result = model.transcribe_numpy(waveform, sample_rate=48000)
+result = model.transcribe(waveform, sample_rate=48000)
 result = model.transcribe("mono-16khz.wav", convert_audio=False)
 ```
 
@@ -171,8 +171,26 @@ require mono 16 kHz input. Stereo NumPy arrays use `(samples, channels)`.
 
 The clip APIs accept raw audio and normalize it once. If you already called
 `fast_omniasr.audio.prepare_audio()`, pass its float32 array of shape
-`(1, samples)` directly to `OmniASR.transcribe_numpy`, either model's
-`transcribe_batch` (as an item), or `OmniASRLLM.transcribe`. Use `sample_rate=16000`.
+`(1, samples)` directly to either model's `transcribe` or as an item in `transcribe_batch`. Use `sample_rate=16000`.
+
+Both runtimes accept the same audio inputs and return a `TranscriptionResult` with
+text, token IDs, chunks, and any available word timing. The runtimes also expose
+model-specific fields such as CTC `logits_shape` and LLM `stop_reason`. Both
+`transcribe_batch` methods default to four clips per batch and keep input order.
+
+```python
+from fast_omniasr import from_pretrained
+
+with from_pretrained(model_id) as model:
+    result = model.transcribe(waveform, sample_rate=16000)
+    print(result.text)
+```
+
+`from_pretrained` recognizes the published OmniASR model names. Pass `kind="ctc"`
+or `kind="llm"` for custom repo names. Existing CTC `transcribe_numpy()` and
+`transcribe(path=...)` calls still work with a `DeprecationWarning`. Use
+`transcribe(audio=..., sample_rate=...)` for arrays and `transcribe(audio=...)`
+for files. Explicit LLM `batch_size=None` still means unlimited and is deprecated.
 
 For recordings longer than about 15 seconds, use `transcribe_long`, on `OmniASR` and `OmniASRLLM`. It cuts the audio every `chunk_length` seconds (default 15), transcribes the chunks, trims whitespace around each chunk, and joins nonempty text with a single space. The per-chunk and single-clip text retain the tokenizer output. There's no overlap handling, so a word on a cut can be damaged:
 
@@ -194,7 +212,7 @@ model = OmniASR("batch/model.onnx", "batch/tokenizer.model")
 results = model.transcribe_batch(["a.wav", "b.wav", waveform], batch_size=4)
 ```
 
-For CTC models, pass `word_timestamps=True` to `transcribe`, `transcribe_numpy`, `transcribe_batch` or `transcribe_long` to get word and token times, as faster-whisper does. In `transcribe_long` they are times in the original recording, even with `vad_filter=True`:
+For CTC models, pass `word_timestamps=True` to `transcribe`, `transcribe_batch` or `transcribe_long` to get word and token times, as faster-whisper does. In `transcribe_long` they are times in the original recording, even with `vad_filter=True`:
 
 ```python
 result = model.transcribe("speech.wav", word_timestamps=True)
@@ -206,7 +224,7 @@ They have 20 ms resolution, and a word's times cover only the frames where the m
 
 ### Beam search, language models and hotwords (CTC)
 
-CTC decoding is greedy by default: the most likely token in each frame, with repeats and blanks removed. Pass a `BeamSearchDecoder` as `decoder` to `transcribe`, `transcribe_numpy`, `transcribe_batch` or `transcribe_long` to run a CTC prefix beam search instead, which ranks whole transcripts by their probability summed over every alignment and can add a word-level n-gram language model and hotwords:
+CTC decoding is greedy by default: the most likely token in each frame, with repeats and blanks removed. Pass a `BeamSearchDecoder` as `decoder` to `transcribe`, `transcribe_batch` or `transcribe_long` to run a CTC prefix beam search instead, which ranks whole transcripts by their probability summed over every alignment and can add a word-level n-gram language model and hotwords:
 
 ```python
 from fast_omniasr import BeamSearchDecoder
