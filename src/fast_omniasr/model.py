@@ -34,6 +34,7 @@ from .tensorrt_builder import (
 )
 from .tokenizer import Tokenizer, check_compatible
 
+
 @dataclass(frozen=True)
 class Word:
     start: float  # seconds into the audio

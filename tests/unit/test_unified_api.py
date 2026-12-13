@@ -1,10 +1,10 @@
-from contextlib import nullcontext
 import io
 import wave
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from test_long_audio import ctc, llm, noise
 
 from fast_omniasr import (
     OmniASR,
@@ -12,7 +12,24 @@ from fast_omniasr import (
     TranscriptionResult,
     from_pretrained,
 )
-from fast_omniasr.llm import OmniASRLLM
+from fast_omniasr.llm import LLMTranscription, OmniASRLLM
+
+
+def noise(samples):
+    return np.random.default_rng(9).uniform(-0.8, 0.8, samples).astype(np.float32)
+
+
+def ctc():
+    model = object.__new__(OmniASR)
+    model.backend = SimpleNamespace(batched=False, infer=lambda _: np.array([[[0., 1.]]]))
+    model.tokenizer = SimpleNamespace(decode=str)
+    return model
+
+
+def llm():
+    model = object.__new__(OmniASRLLM)
+    model._decode = lambda waveform, *_: LLMTranscription(str(waveform.shape[1]), [1], "eos")
+    return model
 
 
 @pytest.mark.parametrize("factory", [ctc, llm])
@@ -36,9 +53,8 @@ def test_ctc_old_entry_points_warn_and_still_transcribe(tmp_path):
     with pytest.warns(DeprecationWarning, match="transcribe_numpy"):
         result = ctc().transcribe_numpy(samples)
     assert result == ctc().transcribe(samples)
-    with pytest.warns(DeprecationWarning, match="path="):
-        with pytest.raises(FileNotFoundError):
-            ctc().transcribe(path=tmp_path / "missing.wav")
+    with pytest.warns(DeprecationWarning, match="path="), pytest.raises(FileNotFoundError):
+        ctc().transcribe(path=tmp_path / "missing.wav")
 
 
 def test_both_runtimes_expose_common_chunk_results():
