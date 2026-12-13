@@ -33,4 +33,4 @@ def test_clip_matches_manifest(clip):
     assert abs(info.frames / info.samplerate - clip["seconds"]) < 0.01
     assert info.frames / info.samplerate <= 30  # within the LLM runtime's clip limit
     assert clip["reference"].strip()
-    assert set(clip["max_cer"]) == {"ctc", "llm"}
+    assert set(clip["max_cer"]) == {"ctc", "ctc_int8", "llm"}

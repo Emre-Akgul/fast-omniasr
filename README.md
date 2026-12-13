@@ -8,6 +8,7 @@ We transcribed the same ten-minute recording with the published 300M v2 models a
 upstream omnilingual-asr. The recording was assembled from pinned English FLEURS
 clips and split into 20-second spans. Wall time covers one complete transcription
 pass. Model loading is measured separately. Memory is peak usage per process.
+The runs used a server-class CPU and a CUDA device in the 40–48 GiB memory class.
 
 | Model | Runtime | Device | Precision | Batch | WER | Time | Peak RSS | Peak device memory |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -24,17 +25,19 @@ pass. Model loading is measured separately. Memory is peak usage per process.
 | LLM | fast-omniasr | CPU | FP32 | 4 | 10.62% | 660.61 s | 13,319 MiB | — |
 | LLM | upstream | CPU | FP32 | 1 | 10.62% | 719.36 s | 13,224 MiB | — |
 | LLM | upstream | CPU | FP32 | 4 | 10.62% | 771.60 s | 13,226 MiB | — |
+| LLM | fast-omniasr | CUDA | BF16 | 4 | 10.62% | 38.80 s | 1,245 MiB | 7,646 MiB |
+| LLM | upstream | CUDA | BF16 | 4 | 10.62% | 13.94 s | 7,220 MiB | 5,678 MiB |
+| LLM | fast-omniasr | CUDA | FP16 | 4 | 10.62% | 24.46 s | 1,458 MiB | 9,780 MiB |
+| LLM | upstream | CUDA | FP16 | 4 | 10.62% | 13.04 s | 7,217 MiB | 5,678 MiB |
 | LLM | fast-omniasr | CUDA | FP32 | 1 | 10.62% | 52.63 s | 4,606 MiB | 9,696 MiB |
 | LLM | fast-omniasr | CUDA | FP32 | 4 | 10.62% | 32.22 s | 1,401 MiB | 15,852 MiB |
 | LLM | upstream | CUDA | FP32 | 1 | 10.62% | 56.89 s | 7,116 MiB | 7,902 MiB |
 | LLM | upstream | CUDA | FP32 | 4 | 10.62% | 28.25 s | 7,116 MiB | 11,770 MiB |
 
-The [full JSON report](benchmarks/long_form.json) includes the FP16 and BF16 cases,
+The [full JSON report](benchmarks/long_form.json) includes every precision and batch combination measured,
 serial and batched transcripts, model revisions, and the recording checksum. The
 published CTC ONNX graph runs serially with either requested batch size. Rows labeled
 `fast-omniasr batch export` use a separate batch-capable graph.
-
-The linked report currently contains 53 of the 56 planned cases. The remaining cases are still running.
 
 ```bash
 python benchmarks/benchmark_long.py --output benchmarks/long_form.json \
