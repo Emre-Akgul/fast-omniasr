@@ -25,6 +25,7 @@
       "sha256": "04d715499167d7a45b8778c9af02558304f96cba46b812559f59539eec5c8eb0",
       "max_cer": {
         "ctc": 16.2,
+        "ctc_int8": 16.5,
         "llm": 8.0
       }
     },
@@ -38,6 +39,7 @@
       "sha256": "c9ea5347e657fb097fa531f38efa0b7b310395254133d36771b051fcf5b42dd0",
       "max_cer": {
         "ctc": 10.0,
+        "ctc_int8": 10.0,
         "llm": 8.0
       }
     },
@@ -51,6 +53,7 @@
       "sha256": "b4cd8a23371fe48b1aba7b7b9c6299f3fe6a526f30ecaa391a171783d21f5ef6",
       "max_cer": {
         "ctc": 14.7,
+        "ctc_int8": 14.7,
         "llm": 11.3
       }
     }
