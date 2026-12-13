@@ -182,7 +182,45 @@ def activation_matmuls(path: Path) -> list[str]:
     return names
 
 
-def quantize(variant: str, ctc: Path, out: Path, calibration_clips: list[Path] | None):
+def encoder_ffn_matmuls(graph) -> dict[str, int]:
+    """Map constant-weight encoder feed-forward MatMuls to their layer indices."""
+    import re
+
+    weights = {tensor.name for tensor in graph.initializer}
+    layers = {}
+    for node in graph.node:
+        if node.op_type != "MatMul" or node.input[1] not in weights:
+            continue
+        layer = re.search(r"/encoder/layers[.](\d+)/ffn/", node.name)
+        if layer is not None:
+            layers[node.name] = int(layer[1])
+    return layers
+
+
+def dynamic_matmul_scope(path: Path, scope: str) -> list[str] | None:
+    """Select weighted MatMul nodes in the encoder's feed-forward blocks."""
+    if scope == "all-linear":
+        return None
+
+    import onnx
+
+    graph = onnx.load(path, load_external_data=False).graph
+    layers = encoder_ffn_matmuls(graph)
+    if not layers:
+        raise ValueError(f"{path} has no weighted encoder feed-forward MatMul nodes")
+    if scope == "encoder-ffn":
+        return list(layers)
+
+    indices = sorted(set(layers.values()))
+    edge = max(1, len(indices) // 10)
+    interior = set(indices[edge:-edge])
+    if not interior:
+        raise ValueError(f"{path} has too few encoder layers for interior FFN quantization")
+    return [name for name, index in layers.items() if index in interior]
+
+
+def quantize(variant: str, ctc: Path, out: Path, calibration_clips: list[Path] | None,
+             *, dynamic_scope: str = "all-linear"):
     """Write one variant under `out/<variant>/`. Returns its path."""
     target = variant_path(variant, ctc, out)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -193,6 +231,7 @@ def quantize(variant: str, ctc: Path, out: Path, calibration_clips: list[Path] |
         quantize_dynamic(source, target, op_types_to_quantize=QUANTIZED_OPS, per_channel=True,
                          weight_type=QuantType.QInt8,
                          use_external_data_format=file_bytes(source) >= 1 << 30,
+                         nodes_to_quantize=dynamic_matmul_scope(source, dynamic_scope),
                          nodes_to_exclude=activation_matmuls(source))
     elif variant == "int8-static":
         from onnxruntime.quantization import (
@@ -525,6 +564,17 @@ def evaluate(args) -> int:
                                       for a, b in zip(reference_texts, texts))
                                   if reference_texts is not None else None),
         }
+        if variant == "int8-dynamic":
+            import onnx
+
+            graph = onnx.load(path, load_external_data=False).graph
+            integer_matmuls = [node.name for node in graph.node if node.op_type == "MatMulInteger"]
+            if integer_matmuls and all("/ffn/" in name for name in integer_matmuls):
+                result["quantization_scope"] = (
+                    "encoder-ffn-interior" if encoder_ffn_matmuls(graph) else "encoder-ffn"
+                )
+            else:
+                result["quantization_scope"] = "all-linear"
         if args.device == "cuda" and variant in ONNX_VARIANTS:
             result["cpu_placed_ops"] = in_fresh_process(cpu_placed_ops, str(path))
         result["hypotheses"] = dict(zip((Path(c).name for c in clips), texts))
@@ -644,6 +694,8 @@ def main(argv=None) -> int:
                        choices=[v for v in VARIANTS if v not in ("fp32", "fp16")],
                        default=["int8-dynamic", "int8-static", "int8-weight-only",
                                 "int4-weight-only"])
+    quant.add_argument("--dynamic-scope", choices=["all-linear", "encoder-ffn", "encoder-ffn-interior"],
+                       default="all-linear", help="weighted MatMul layers for int8-dynamic")
     quant.add_argument("--calibration", type=Path, help="calibration.json (int8-static)")
     ev = sub.add_parser("evaluate", help="per-language WER/CER, latency, memory, gates")
     ev.add_argument("--ctc", type=Path, required=True)
@@ -677,7 +729,7 @@ def main(argv=None) -> int:
         clips = read_calibration(args.calibration) if args.calibration else None
         for variant in args.variants:
             start = time.perf_counter()
-            path = quantize(variant, args.ctc, args.out, clips)
+            path = quantize(variant, args.ctc, args.out, clips, dynamic_scope=args.dynamic_scope)
             print(json.dumps({"variant": variant, "path": str(path), "bytes": file_bytes(path),
                               "seconds": round(time.perf_counter() - start, 1)}), flush=True)
         return 0

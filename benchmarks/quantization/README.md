@@ -21,8 +21,17 @@ This evaluation compared quantized variants on the 300M v2 checkpoint before the
 | 1B | [INT8 graph](https://huggingface.co/EmreAkgul/omniASR-CTC-1B-ONNX/tree/cd6c2b83b4ff7ab2e3169bf3158862cc20124263/int8) | [FLEURS release report](https://huggingface.co/EmreAkgul/omniASR-CTC-1B-ONNX/blob/cd6c2b83b4ff7ab2e3169bf3158862cc20124263/parity/ctc_int8.json) |
 | 1B v2 | [INT8 graph](https://huggingface.co/EmreAkgul/omniASR-CTC-1B-v2-ONNX/tree/72ad006be832583190306408982478cc04a52d72/int8) | [FLEURS release report](https://huggingface.co/EmreAkgul/omniASR-CTC-1B-v2-ONNX/blob/72ad006be832583190306408982478cc04a52d72/parity/ctc_int8.json) |
 | 3B | [INT8 graph](https://huggingface.co/EmreAkgul/omniASR-CTC-3B-ONNX/tree/f8a8d04df66331352416ba75c707b1604877669a/int8) | [FLEURS release report](https://huggingface.co/EmreAkgul/omniASR-CTC-3B-ONNX/blob/f8a8d04df66331352416ba75c707b1604877669a/parity/ctc_int8.json) |
+| 3B v2 | [INT8 graph](https://huggingface.co/EmreAkgul/omniASR-CTC-3B-v2-ONNX/tree/85d855e3158907d7c0d8be04144561ce038b5970/int8) | [FLEURS release report](https://huggingface.co/EmreAkgul/omniASR-CTC-3B-v2-ONNX/blob/85d855e3158907d7c0d8be04144561ce038b5970/parity/ctc_int8.json) |
+| 7B | [INT8 graph](https://huggingface.co/EmreAkgul/omniASR-CTC-7B-ONNX/tree/b4f5d6fa380f3264b00234a6cbdfa7f353ff2873/int8) | [FLEURS release report](https://huggingface.co/EmreAkgul/omniASR-CTC-7B-ONNX/blob/b4f5d6fa380f3264b00234a6cbdfa7f353ff2873/parity/ctc_int8.json) |
+| 7B v2 | [INT8 graph](https://huggingface.co/EmreAkgul/omniASR-CTC-7B-v2-ONNX/tree/d1a180d5f497132dff0e321ad863d720a9b97617/int8) | [FLEURS release report](https://huggingface.co/EmreAkgul/omniASR-CTC-7B-v2-ONNX/blob/d1a180d5f497132dff0e321ad863d720a9b97617/parity/ctc_int8.json) |
 
 Each report compares the released graph with its FP32 source on all 160 pinned FLEURS clips.
+Use `--variants int8-dynamic --dynamic-scope encoder-ffn` when building a graph
+that quantizes the encoder feed-forward layers and keeps attention and the output
+projection in FP32. Use `--dynamic-scope encoder-ffn-interior` to additionally
+leave the first and last tenth of encoder layers in FP32. Both profiles use the
+same release gates as the default all-linear graph.
+
 
 `tools/quantize_ctc.py` builds the variants, scores them on the pinned FLEURS sample
 (`benchmarks/fleurs/manifest.json`: 8 languages x 20 test utterances, 1,788 s of audio) and
