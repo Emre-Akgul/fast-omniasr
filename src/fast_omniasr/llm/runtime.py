@@ -510,8 +510,14 @@ class OmniASRLLM:
         if not waveforms:
             return []
         self._warn_without_language(lang)
-        if not self._use_batched_decoder():
-            return [self._decode(audio, limit, language, penalty)
+        return self._decode_many(waveforms, limits, language, penalty, batch_size)
+
+    def _decode_many(self, waveforms, limits, language, penalty, batch_size, *,
+                     beam_size=1, length_norm=False, serial=False):
+        if not waveforms:
+            return []
+        if serial or beam_size > 1 or not self._use_batched_decoder():
+            return [self._decode(audio, limit, language, penalty, beam_size, length_norm)
                     for audio, limit in zip(waveforms, limits, strict=True)]
         with self._ensure_lock("_lock"):
             if self.closed:
@@ -636,6 +642,7 @@ class OmniASRLLM:
         length_norm: bool = False,
         vad_filter: bool = False,
         vad_options=None,
+        batch_size: int = 1,
     ) -> LLMTranscription:
         """Transcribe a recording of any length by cutting it every `chunk_length` seconds
         (at most 30) and joining the text in order. Chunks don't overlap and nothing is
@@ -649,20 +656,27 @@ class OmniASRLLM:
         dict of its fields. A chunk then holds at most `chunk_length` seconds of audio, but
         its `start` and `end` can span more, since silence is left out. If the VAD finds no
         speech, the decoder doesn't run and the result has empty text and no chunks.
-        Non-speech the VAD mistakes for speech, such as some tones, is still decoded."""
+        Non-speech the VAD mistakes for speech, such as some tones, is still decoded.
+
+        `batch_size` limits the number of chunks decoded together. Supported ONNX
+        bundles batch greedy decoding. Beam search, BF16, Torch and older bundles
+        process chunks sequentially."""
         max_new_tokens, repetition_penalty, beam_size = self._check_request(
             max_new_tokens, repetition_penalty, beam_size, length_norm)
+        batch_size = check_batch_size(batch_size)
         chunks = prepare_chunks(audio, sample_rate, chunk_length=chunk_length,
                                 convert_audio=convert_audio, max_chunk_length=30,
                                 vad_filter=vad_filter, vad_options=vad_options)
         self._warn_without_language(lang)
         language = self._language(lang)
-        results = []
-        for start, end, waveform, _ in chunks:
-            result = self._decode(waveform, max_new_tokens, language, repetition_penalty,
-                                  beam_size, length_norm)
-            results.append(LLMTranscriptionChunk(start, end, result.text, result.token_ids,
-                                                 result.stop_reason))
+        decoded = self._decode_many(
+            [chunk.audio for chunk in chunks], [max_new_tokens] * len(chunks), language,
+            repetition_penalty, batch_size, beam_size=beam_size, length_norm=length_norm,
+            serial=batch_size == 1,
+        )
+        results = [LLMTranscriptionChunk(chunk.start, chunk.end, result.text, result.token_ids,
+                                         result.stop_reason)
+                   for chunk, result in zip(chunks, decoded, strict=True)]
         reasons = [chunk.stop_reason for chunk in results if chunk.stop_reason != "eos"]
         return LLMTranscription(
             " ".join(text for chunk in results if (text := chunk.text.strip())),

@@ -263,6 +263,10 @@ limits of one, two and three decoder rows produced 0.149, 0.143 and 0.150
 clips per second. All tokens and stop reasons matched serial decoding.
 [Batch-size benchmark](benchmarks/llm_300m_v2_batch_sizes.json).
 
+For long recordings, set `model.transcribe_long(audio, batch_size=4)` to decode
+up to four prepared chunks together with a supported ONNX model. Greedy batching
+preserves chunk order and times. The default is one chunk at a time.
+
 On the three committed FLEURS clips with the 300M v2 fp16 model and token limits of
 4, 32 and 64, the median time for all three clips was 0.70 s batched and 0.99 s
 serially. All three token sequences and stop reasons matched. At a 1,502-position
