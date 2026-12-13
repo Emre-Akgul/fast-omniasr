@@ -226,3 +226,28 @@ the language row (about 0.1, 1.3 and 1.6 ms at these lengths), so the full savin
 about 7 ms (0.37%). A device-resident context would need that row written on the GPU, which
 takes a graph change or a raw CUDA copy (ONNX Runtime's Python API updates whole tensors
 only). For under 0.4% of a transcription, the runtime keeps the host round trip.
+
+## Ten-minute transcription comparison
+
+Run the CTC and LLM benchmark against the upstream Omnilingual ASR pipeline from a checkout
+with `omnilingual-asr`, `fast-omniasr[onnx,hub]`, and CUDA runtime dependencies installed.
+For CUDA runs, install `fast-omniasr[cuda,hub]` instead of the CPU ONNX extra.
+
+```bash
+python benchmarks/benchmark_long.py --output benchmarks/long_form.json
+```
+
+The script writes JSON and a Markdown table. It verifies the pinned FLEURS audio, then places
+English test utterances in 20-second spans, padding each with silence. It repeats the source
+sequence until the recording reaches ten minutes. Both runtimes read the same file and decode
+the same spans. The results include corpus WER, elapsed transcription time, and peak process
+memory. CUDA rows also report sampled device memory for the benchmark process. Model loading
+is measured separately and may include downloads on the first run.
+
+The default comparison uses batch sizes 1 and 4 with the published 300M v2 models.
+An ONNX CTC graph without a batch axis decodes serially in both rows. Use
+`--ctc-batch-export` with a matching `export_onnx.py --batch` bundle to measure actual CTC
+batching. The LLM reports its stop reasons, and both runtimes use greedy decoding with the
+same language code. Reported WER includes the effect of each implementation's preprocessing
+and generation limits. Use `--devices cpu` on a CPU-only host and `--include-int8` with
+`--ctc-revision` pointing at a published INT8 bundle to include the INT8 CPU rows.
