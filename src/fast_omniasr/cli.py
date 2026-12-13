@@ -127,7 +127,7 @@ def _subtitles(result, output_format: str) -> str:
 
 def _render_result(path, result, output_format, label, confidence):
     if output_format == "json":
-        fields = asdict(result) if confidence else asdict(result, dict_factory=_unscored_fields)
+        fields = asdict(result, dict_factory=_unguarded_fields if confidence else _unscored_fields)
         return json.dumps({"path": path, **fields}, ensure_ascii=False, default=str) + "\n"
     if output_format in {"srt", "vtt"}:
         return _subtitles(result, output_format)
@@ -168,7 +168,12 @@ def _results(model, paths, long, request, batch_size):
             yield path, result, None
 def _unscored_fields(items):
     added = {"token_probabilities", "token_logprobs", "avg_logprob", "probability"}
-    return {key: value for key, value in items if key not in added}
+    return _unguarded_fields((key, value) for key, value in items if key not in added)
+
+
+def _unguarded_fields(items):
+    return {key: value for key, value in items
+            if key not in ("safeguards_triggered", "fallback_used") or value}
 
 
 
