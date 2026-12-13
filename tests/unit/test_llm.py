@@ -81,12 +81,12 @@ def test_repetition_penalty_steers_the_torch_decode_loop():
     assert result.token_ids == [3, 4, 3]
 
 
-def test_conversion_is_opt_in_and_the_length_limit_applies_after_it():
+def test_conversion_has_strict_mode_and_length_limit_applies_after_it():
     model, _ = runtime([2])
     stereo = np.zeros((16000, 2), np.float32)
     with pytest.raises(ValueError, match="convert_audio=True"):
-        model.transcribe(stereo)
-    assert model.transcribe(stereo, convert_audio=True).stop_reason == "eos"
+        model.transcribe(stereo, convert_audio=False)
+    assert model.transcribe(stereo).stop_reason == "eos"
     with pytest.raises(ValueError, match="30 seconds"):
         model.transcribe(np.zeros((480001, 2), np.float32), convert_audio=True)
 
