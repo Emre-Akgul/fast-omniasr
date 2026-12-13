@@ -1,7 +1,10 @@
 """Compare FP32 batched decoder outputs with an experimental shared K/V buffer."""
 
 import argparse
+import json
+import statistics
 import tempfile
+import time
 from pathlib import Path
 
 import numpy as np
@@ -112,7 +115,7 @@ def export(source, output):
     onnx.save(model, output)
 
 
-def compare(directory, steps):
+def compare(directory, steps, prefix_lengths=(11, 17)):
     source = directory / "decoder_batched.onnx"
     # Keep external-data paths relative to the same weight directory.
     with tempfile.NamedTemporaryFile(suffix=".onnx", dir=directory) as temporary:
@@ -125,7 +128,7 @@ def compare(directory, steps):
                        if value.name.startswith("past_")]
         _, _, heads, width = reference.get_inputs()[2].shape
         hidden = reference.get_inputs()[0].shape[-1]
-        lengths = np.array([11, 17])
+        lengths = np.array(prefix_lengths, dtype=np.int64)
         prefix = int(max(lengths))
         capacity = prefix + steps
         offsets = prefix - lengths
@@ -139,6 +142,7 @@ def compare(directory, steps):
         for buffer in buffers:
             buffer.update_inplace(np.zeros((2, heads, capacity, width), dtype=np.float32))
         worst = 0.0
+        reference_times, shared_times = [], []
         for step in range(steps):
             past = 0 if not step else prefix + step
             total = prefix + step + 1
@@ -147,8 +151,10 @@ def compare(directory, steps):
             padding = (keys < offsets[:, None])[:, None, None, :]
             positions = np.maximum(queries - offsets[:, None], 0)
             inputs = {"context": context, "tokens": token, "position_ids": positions}
-            expected, *initial = reference.run(
-                None, {**inputs, "key_padding": padding, **dict(zip(cache_names, initial, strict=True))})
+            feeds = {**inputs, "key_padding": padding, **dict(zip(cache_names, initial, strict=True))}
+            start = time.perf_counter()
+            expected, *initial = reference.run(None, feeds)
+            reference_times.append(time.perf_counter() - start)
             io = experiment.io_binding()
             io.bind_output("logits", "cpu")
             bias = np.where(padding & (queries[:, None] != keys), -np.inf, 0).astype(np.float32)
@@ -159,7 +165,9 @@ def compare(directory, steps):
             for name, buffer in zip(cache_names, buffers, strict=True):
                 io.bind_ortvalue_input(name, buffer)
                 io.bind_ortvalue_output(name.replace("past_", "present_"), buffer)
+            start = time.perf_counter()
             experiment.run_with_iobinding(io)
+            shared_times.append(time.perf_counter() - start)
             result = io.get_outputs()
             for actual, buffer, wanted in zip(result[1:], buffers, initial, strict=True):
                 assert actual.data_ptr() == buffer.data_ptr()
@@ -171,14 +179,36 @@ def compare(directory, steps):
             np.testing.assert_array_equal(logits.argmax(axis=1), expected.argmax(axis=1))
             token = expected.argmax(axis=1)[:, None]
             context = context[:, :0]
-        print(f"{2 * steps} token checks matched. Maximum absolute logit difference {worst:.6g}.")
+        return {
+            "onnxruntime": ort.__version__,
+            "threads": 4,
+            "prefix_lengths": list(prefix_lengths),
+            "token_checks_matched": 2 * steps,
+            "max_abs_logit_difference": worst,
+            "reference_prefill_seconds": reference_times[0],
+            "shared_prefill_seconds": shared_times[0],
+            "reference_decode_median_seconds": (statistics.median(reference_times[1:])
+                                                if steps > 1 else None),
+            "shared_decode_median_seconds": (statistics.median(shared_times[1:])
+                                             if steps > 1 else None),
+            "static_capacity_positions": capacity,
+            "static_cache_bytes": len(buffers) * 2 * heads * capacity * width * 4,
+        }
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--steps", type=int, default=8)
+    parser.add_argument("--prefix-lengths", nargs=2, type=int, default=(11, 17))
     args = parser.parse_args()
     if args.steps < 1:
         parser.error("--steps must be positive")
-    compare(args.directory, args.steps)
+    if min(args.prefix_lengths) < 1:
+        parser.error("--prefix-lengths must be positive")
+    config_path = args.directory / "config.json"
+    if config_path.is_file():
+        context_limit = json.loads(config_path.read_text())["max_seq_len"]
+        if max(args.prefix_lengths) + args.steps > context_limit:
+            parser.error("The prefix and decoding steps exceed the model context limit")
+    print(json.dumps(compare(args.directory, args.steps, args.prefix_lengths), indent=2))
