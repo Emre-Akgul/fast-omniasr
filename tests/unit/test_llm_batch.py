@@ -40,10 +40,11 @@ def test_finished_rows_leave_the_cache_and_results_keep_input_order():
     assert [r.stop_reason for r in results] == ["eos", "context_limit", "max_new_tokens"]
 
 
-def test_legacy_model_uses_single_clip_path():
+@pytest.mark.parametrize(("batched", "precision"), [(False, "fp32"), (True, "bf16")])
+def test_legacy_and_bf16_models_use_single_clip_path(batched, precision):
     model = object.__new__(OmniASRLLM)
     model.backend = "onnx"
-    model.onnx = SimpleNamespace(batched=False)
+    model.onnx = SimpleNamespace(batched=batched, precision=precision)
     model.closed = False
     model._decode = lambda audio, limit, *_: (audio.shape[-1], limit)
     with pytest.warns(UserWarning):
@@ -105,7 +106,8 @@ def test_batch_size_groups_similar_lengths_and_restores_order():
     model = object.__new__(OmniASRLLM)
     model.closed = False
     model.backend = "onnx"
-    model.onnx = SimpleNamespace(batched=True, encode=lambda audio: np.ones((1, audio.size, 1)))
+    model.onnx = SimpleNamespace(batched=True, precision="fp32",
+                                 encode=lambda audio: np.ones((1, audio.size, 1)))
     groups = []
 
     def decode(contexts, limits, penalty):

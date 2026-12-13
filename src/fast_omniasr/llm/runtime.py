@@ -466,7 +466,7 @@ class OmniASRLLM:
 
         Updated ONNX bundles batch the decoder across unequal audio lengths.
         An optional batch_size limits the number of decoder rows, grouping clips
-        of similar duration. Legacy bundles and Torch models process clips sequentially.
+        of similar duration. BF16, legacy bundles and Torch models process clips sequentially.
         """
         if self.closed:
             raise RuntimeError("This OmniASRLLM model is closed")
@@ -503,7 +503,7 @@ class OmniASRLLM:
         if not waveforms:
             return []
         self._warn_without_language(lang)
-        if self.backend != "onnx" or not self.onnx.batched:
+        if not self._use_batched_decoder():
             return [self._decode(audio, limit, language, penalty)
                     for audio, limit in zip(waveforms, limits, strict=True)]
         with self._ensure_lock("_lock"):
@@ -526,6 +526,9 @@ class OmniASRLLM:
                 for index, result in zip(group, decoded, strict=True):
                     results[index] = result
             return results
+
+    def _use_batched_decoder(self) -> bool:
+        return self.backend == "onnx" and self.onnx.batched and self.onnx.precision != "bf16"
 
     def _decode_batch(self, contexts, limits, penalty):
         lengths = np.array([len(ctx) for ctx in contexts])

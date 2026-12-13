@@ -25,7 +25,7 @@ pytestmark = [
     pytest.param("cuda", "bf16", False, MODEL_300M, marks=pytest.mark.cuda),
     pytest.param("cuda", "fp16", False, MODEL_1B, marks=pytest.mark.cuda),
 ])
-def test_published_llm_batch_parity(device, precision, low_memory, bundle):
+def test_published_llm_batch_parity(device, precision, low_memory, bundle, monkeypatch):
     import onnxruntime as ort
 
     from fast_omniasr.llm import OmniASRLLM
@@ -55,5 +55,11 @@ def test_published_llm_batch_parity(device, precision, low_memory, bundle):
     with load() as model:
         assert model.onnx.batched
         assert model.transcribe_batch(clips, **options) == serial
+        if precision == "bf16":
+            # BF16 uses the original decoder by default. Exercise the experimental
+            # batch graph separately so this configuration still checks both paths.
+            with monkeypatch.context() as scoped:
+                scoped.setattr(model, "_use_batched_decoder", lambda: True)
+                assert model.transcribe_batch(clips, **options) == serial
         assert model.transcribe(clips[1], beam_size=2, **options) == beam
     assert serial[0].stop_reason == "eos"

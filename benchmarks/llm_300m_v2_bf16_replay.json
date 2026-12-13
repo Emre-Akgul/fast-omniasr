@@ -1,0 +1,193 @@
+{
+  "protocol": "One warm measured pass per mode on pinned FLEURS clips, with batches of three. Each language uses its matching language code. Decoder swap timings are included in the end-to-end measurements.",
+  "runs": [
+    {
+      "model": "EmreAkgul/omniASR-LLM-300M-v2-ONNX",
+      "revision": "733a90f4b083ddc45a80235fba9491897e51f292",
+      "onnxruntime": "1.23.2",
+      "fleurs_revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+      "precision": "bf16",
+      "clips": {
+        "en_us": [
+          "2074231104398719826.wav",
+          "1722118868151836971.wav",
+          "2133693849393745219.wav"
+        ],
+        "tr_tr": [
+          "4104225732856888601.wav",
+          "15512415003885194349.wav",
+          "16546958546815905919.wav"
+        ],
+        "ckb_iq": [
+          "16131851921135265697.wav",
+          "12905965778635161254.wav",
+          "5808801713532599422.wav"
+        ]
+      },
+      "serial": {
+        "clips": 9,
+        "seconds": 10.08379296597559,
+        "clips_per_second": 0.8925212993134142,
+        "replayed_clips": 0,
+        "replay_seconds_including_swaps": 0,
+        "decoder_loads": [],
+        "swap_seconds": 0
+      },
+      "batched": {
+        "clips": 9,
+        "seconds": 10.732001438969746,
+        "clips_per_second": 0.8386133799162055,
+        "replayed_clips": 2,
+        "replay_seconds_including_swaps": 3.2176985889673233,
+        "decoder_loads": [
+          {
+            "batched": false,
+            "swap": true,
+            "seconds": 1.0717086390359327
+          },
+          {
+            "batched": true,
+            "swap": true,
+            "seconds": 1.1009354229317978
+          },
+          {
+            "batched": false,
+            "swap": true,
+            "seconds": 0.903886157902889
+          }
+        ],
+        "swap_seconds": 3.0765302198706195
+      },
+      "token_and_stop_parity": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "batch_size": 3
+    },
+    {
+      "model": "EmreAkgul/omniASR-LLM-300M-v2-ONNX",
+      "revision": "733a90f4b083ddc45a80235fba9491897e51f292",
+      "onnxruntime": "1.23.2",
+      "fleurs_revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+      "precision": "bf16",
+      "batch_size": 3,
+      "clips": {
+        "en_us": [
+          "2074231104398719826.wav",
+          "1722118868151836971.wav",
+          "2133693849393745219.wav",
+          "2782797728435367637.wav",
+          "1803816418609037922.wav",
+          "13070914954918539330.wav"
+        ],
+        "tr_tr": [
+          "4104225732856888601.wav",
+          "15512415003885194349.wav",
+          "16546958546815905919.wav",
+          "7174199309610704527.wav",
+          "11832895795546081738.wav",
+          "13213290455858218904.wav"
+        ],
+        "ckb_iq": [
+          "16131851921135265697.wav",
+          "12905965778635161254.wav",
+          "5808801713532599422.wav",
+          "6016513338091278919.wav",
+          "13658532316453048206.wav",
+          "8386088973853718028.wav"
+        ]
+      },
+      "serial": {
+        "clips": 18,
+        "seconds": 17.084081909037195,
+        "clips_per_second": 1.053612368275892,
+        "replayed_clips": 0,
+        "replay_seconds_including_swaps": 0,
+        "decoder_loads": [],
+        "swap_seconds": 0
+      },
+      "batched": {
+        "clips": 18,
+        "seconds": 21.160488847992383,
+        "clips_per_second": 0.8506419737891718,
+        "replayed_clips": 5,
+        "replay_seconds_including_swaps": 7.640068069915287,
+        "decoder_loads": [
+          {
+            "batched": false,
+            "swap": true,
+            "seconds": 0.6746970888925716
+          },
+          {
+            "batched": true,
+            "swap": true,
+            "seconds": 0.7376498590456322
+          },
+          {
+            "batched": false,
+            "swap": true,
+            "seconds": 1.0821437009144574
+          },
+          {
+            "batched": true,
+            "swap": true,
+            "seconds": 0.8318642940139398
+          },
+          {
+            "batched": false,
+            "swap": true,
+            "seconds": 0.8114778840681538
+          },
+          {
+            "batched": true,
+            "swap": true,
+            "seconds": 0.9149855810683221
+          },
+          {
+            "batched": false,
+            "swap": true,
+            "seconds": 0.8060991530073807
+          },
+          {
+            "batched": true,
+            "swap": true,
+            "seconds": 0.8155465379822999
+          },
+          {
+            "batched": false,
+            "swap": true,
+            "seconds": 0.7996853230288252
+          }
+        ],
+        "swap_seconds": 7.474149422021583
+      },
+      "token_and_stop_parity": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    }
+  ]
+}
