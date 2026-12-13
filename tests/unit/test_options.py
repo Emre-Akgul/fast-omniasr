@@ -144,3 +144,22 @@ def test_validate_llm_passes_threads_only_to_onnx(tmp_path, monkeypatch, backend
     with pytest.raises(SystemExit):
         module.main()
     assert ("threads" in seen) is expect_threads
+
+
+@pytest.mark.parametrize("kind", [int, np.int32, np.int64])
+def test_llm_integer_request_options(kind):
+    model = object.__new__(OmniASRLLM)
+    budget, _, beam = model._check_request(kind(64), 1, kind(4), False)
+    assert (budget, beam) == (64, 4)
+    assert type(budget) is type(beam) is int
+
+
+@pytest.mark.parametrize("name", ["beam_size", "max_new_tokens"])
+@pytest.mark.parametrize("value", [True, False, np.bool_(True), 0, -1, 2.5, 5.0, "4", None])
+def test_llm_integer_request_errors_name_the_option_and_value(name, value):
+    model = object.__new__(OmniASRLLM)
+    options = {"max_new_tokens": 2, "beam_size": 1, "repetition_penalty": 1, "length_norm": False}
+    options[name] = value
+    with pytest.raises(ValueError) as exc:
+        model._check_request(**options)
+    assert name in str(exc.value) and repr(value) in str(exc.value)

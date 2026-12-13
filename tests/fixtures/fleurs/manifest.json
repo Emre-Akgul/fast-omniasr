@@ -11,7 +11,7 @@
     },
     "llm": {
       "repo": "EmreAkgul/omniASR-LLM-300M-v2-ONNX",
-      "revision": "dfd02a38ca9050cc83411ff28317278c683df103"
+      "revision": "733a90f4b083ddc45a80235fba9491897e51f292"
     }
   },
   "clips": [

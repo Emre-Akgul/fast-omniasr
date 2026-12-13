@@ -9,8 +9,16 @@ from pathlib import Path
 
 import numpy as np
 
-from ..audio import DEFAULT_CHUNK_LENGTH, load_audio, prepare_audio, prepare_chunks
-from ..options import check_device, check_device_index, check_flag, resolve_threads
+from ..audio import DEFAULT_CHUNK_LENGTH, load_audio, prepare_chunks, prepare_transcription_audio
+from ..options import (
+    check_batch_size,
+    check_beam_size,
+    check_device,
+    check_device_index,
+    check_flag,
+    check_positive_integer,
+    resolve_threads,
+)
 from ..precision import check_precision
 from ..tokenizer import Tokenizer
 
@@ -45,24 +53,30 @@ def _check_repetition_penalty(penalty) -> float:
     return float(penalty)
 
 
-def _next_token(logits, generated, penalty) -> int:
-    """Greedy choice after the repetition penalty, with the same rule as faster-whisper
-    (CTranslate2): each token generated so far has its score multiplied by `penalty` if
-    negative and divided by it otherwise, so values above 1 discourage repeats."""
-    if not generated or penalty == 1:
-        return int(logits.argmax(-1).item())
+def _penalized_scores(logits, generated, penalty):
     values = logits.float().cpu().numpy() if hasattr(logits, "cpu") else logits
     values = np.array(values, dtype=np.float32, copy=True).reshape(-1)
     ids = np.unique(generated)
     scores = values[ids]
     values[ids] = np.where(scores < 0, scores * penalty, scores / penalty)
-    return int(values.argmax())
+    return values
 
 
-def _check_beam_size(beam_size) -> int:
-    if not isinstance(beam_size, int) or isinstance(beam_size, bool) or beam_size < 1:
-        raise ValueError(f"beam_size must be a positive integer, got {beam_size!r}")
-    return beam_size
+def _next_token(logits, generated, penalty) -> int:
+    """Greedy choice with CTranslate2's sign-dependent repetition penalty."""
+    if not generated or penalty == 1:
+        return int(logits.argmax(-1).item())
+    return int(_penalized_scores(logits, generated, penalty).argmax())
+
+
+def _bf16_near_tie(logits, generated, penalty):
+    """Two bf16 ulps around the winning score, checked after repetition scoring."""
+    values = (_penalized_scores(logits, generated, penalty) if generated and penalty != 1
+              else logits.reshape(-1))
+    second, first = np.partition(values, -2)[-2:]
+    _, exponent = math.frexp(float(max(abs(first), abs(second))))
+    return first - second <= math.ldexp(1.0, exponent - 7)
+
 
 
 def _log_probs(logits, generated, penalty) -> np.ndarray:
@@ -191,12 +205,15 @@ class OmniASRLLM:
         low_memory: bool = False,
         precision: str = "fp32",
         device_index: int | None = None,
+        shared_cache: bool = False,
     ):
         """`device_index` picks the GPU for device="cuda" (default: ONNX Runtime's GPU 0).
         `threads` (default 4) and `low_memory` apply to backend="onnx"; the TorchScript
         baseline uses PyTorch's process-wide thread setting and loads one copy, so it
         rejects both rather than silently ignoring them. `cached` selects the TorchScript
-        baseline's decoder; the ONNX backend always decodes with an explicit KV cache."""
+        baseline's decoder; the ONNX backend always decodes with an explicit KV cache.
+        `shared_cache=True` enables the experimental local shared-cache graph for
+        greedy ONNX batches on CPU (FP32 or FP16) or CUDA (FP16)."""
         self.closed = False
         self._lock = threading.Lock()
         self._language_lock = threading.Lock()
@@ -206,6 +223,10 @@ class OmniASRLLM:
         device_index = check_device_index(device_index, device)
         check_flag("low_memory", low_memory)
         check_flag("cached", cached)
+        check_flag("shared_cache", shared_cache)
+        if shared_cache and (backend, device, precision) not in (
+                ("onnx", "cpu", "fp32"), ("onnx", "cpu", "fp16"), ("onnx", "cuda", "fp16")):
+            raise ValueError("shared_cache requires ONNX with FP32/FP16 on CPU or FP16 on CUDA")
         if backend == "onnx":
             threads = resolve_threads(threads)
         else:
@@ -246,6 +267,8 @@ class OmniASRLLM:
 
             self.onnx = ONNXLLMBackend(directory, device, threads, low_memory, precision,
                                        device_index)
+            if shared_cache:
+                self.onnx.enable_shared_cache()
             self.device = device
             self.cached = True
             return
@@ -307,8 +330,13 @@ class OmniASRLLM:
         check_precision(precision, device)
         if precision != "fp32":
             required = {f"{precision}/encoder.onnx", f"{precision}/decoder.onnx", "tokenizer.model"}
+
+            def variant_files(config):
+                batched = {f"{precision}/decoder_batched.onnx"} & config.get("files", {}).keys()
+                return required | _language_files(config) | batched
+
             _, verified, snapshot = download_verified(
-                repo_id, lambda config: required | _language_files(config), revision=revision,
+                repo_id, variant_files, revision=revision,
                 cache_dir=cache_dir, dependencies=True, local_files_only=local_files_only,
                 return_snapshot=True,
             )
@@ -328,7 +356,8 @@ class OmniASRLLM:
             listed = config.get("files", {})
             graphs = {"decoder.onnx"} if "decoder.onnx" in listed else {
                 "decoder_prefill.onnx", "decoder_step.onnx"} & listed.keys()
-            return required | graphs | _language_files(config)
+            batched = {"decoder_batched.onnx"} & listed.keys()
+            return required | graphs | _language_files(config) | batched
 
         _, verified, snapshot = download_verified(
             repo_id, fp32_files, revision=revision, cache_dir=cache_dir, dependencies=True,
@@ -415,15 +444,15 @@ class OmniASRLLM:
 
         `beam_size` above 1 runs upstream's beam search instead of greedy decoding
         (upstream's own pipeline uses 5 beams); `length_norm=True` ranks hypotheses by
-        their mean token log-probability, as upstream's `length_norm` option does. The
-        graphs are batch-one, so each step runs the decoder once per live beam: decoding
-        is up to `beam_size` times slower and holds up to `beam_size` K/V caches."""
+        their mean token log-probability, as upstream's `length_norm` option does. Each step
+        runs the decoder once per live beam: decoding is up to `beam_size` times slower and
+        holds up to `beam_size` K/V caches."""
         max_new_tokens, repetition_penalty, beam_size = self._check_request(
             max_new_tokens, repetition_penalty, beam_size, length_norm)
         waveform = (
             load_audio(audio, convert_audio=convert_audio)
             if isinstance(audio, (str, Path))
-            else prepare_audio(audio, sample_rate, convert_audio=convert_audio)
+            else prepare_transcription_audio(audio, sample_rate, convert_audio=convert_audio)
         )
         if waveform.shape[1] > 30 * 16000:
             raise ValueError("This runtime supports clips of at most 30 seconds")
@@ -431,19 +460,135 @@ class OmniASRLLM:
         return self._decode(waveform, max_new_tokens, self._language(lang), repetition_penalty,
                             beam_size, length_norm)
 
+    def transcribe_batch(self, audios, *, sample_rate=16000, max_new_tokens=512,
+                         lang=None, convert_audio=False, repetition_penalty=1, batch_size=None):
+        """Greedy-decode clips in input order with a shared or per-clip token budget.
+
+        Updated ONNX bundles batch the decoder across unequal audio lengths.
+        An optional batch_size limits the number of decoder rows, grouping clips
+        of similar duration. BF16, legacy bundles and Torch models process clips sequentially.
+        """
+        if self.closed:
+            raise RuntimeError("This OmniASRLLM model is closed")
+        if batch_size is not None:
+            batch_size = check_batch_size(batch_size)
+        check_flag("convert_audio", convert_audio)
+        penalty = _check_repetition_penalty(repetition_penalty)
+        if isinstance(audios, (str, Path, np.ndarray)):
+            raise TypeError("Expected an iterable of clips. Wrap a single path or waveform in a list.")
+        clips = list(audios)
+        if isinstance(max_new_tokens, np.ndarray):
+            if max_new_tokens.ndim != 1 or max_new_tokens.dtype.kind not in "iu":
+                raise ValueError("max_new_tokens must be a one-dimensional integer array")
+            max_new_tokens = max_new_tokens.tolist()
+        if isinstance(max_new_tokens, (tuple, list)):
+            if len(max_new_tokens) != len(clips):
+                raise ValueError("Expected one max_new_tokens value per clip")
+            limits = [self._check_request(limit, penalty)[0] for limit in max_new_tokens]
+        else:
+            limit, _, _ = self._check_request(max_new_tokens, penalty)
+            limits = [limit] * len(clips)
+        language = self._language(lang)
+        waveforms = []
+        for index, clip in enumerate(clips):
+            try:
+                audio = (load_audio(clip, convert_audio=convert_audio)
+                         if isinstance(clip, (str, Path))
+                         else prepare_transcription_audio(clip, sample_rate, convert_audio=convert_audio))
+                if audio.shape[1] > 30 * 16000:
+                    raise ValueError("This runtime supports clips of at most 30 seconds")
+            except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid audio at index {index}: {exc}") from exc
+            waveforms.append(audio)
+        if not waveforms:
+            return []
+        self._warn_without_language(lang)
+        if not self._use_batched_decoder():
+            return [self._decode(audio, limit, language, penalty)
+                    for audio, limit in zip(waveforms, limits, strict=True)]
+        with self._ensure_lock("_lock"):
+            if self.closed:
+                raise RuntimeError("This OmniASRLLM model is closed")
+            indices = list(range(len(waveforms)))
+            if batch_size is not None and batch_size < len(indices):
+                indices.sort(key=lambda i: waveforms[i].shape[1])
+            group_size = batch_size or len(indices)
+            results = [None] * len(indices)
+            for start in range(0, len(indices), group_size):
+                group = indices[start:start + group_size]
+                contexts = []
+                for index in group:
+                    ctx = self.onnx.encode(waveforms[index])
+                    if language is not None:
+                        ctx[:, -1] = language
+                    contexts.append(ctx[0])
+                decoded = self._decode_batch(contexts, [limits[i] for i in group], penalty)
+                for index, result in zip(group, decoded, strict=True):
+                    results[index] = result
+            return results
+
+    def _use_batched_decoder(self) -> bool:
+        return self.backend == "onnx" and self.onnx.batched and self.onnx.precision != "bf16"
+
+    def _decode_batch(self, contexts, limits, penalty):
+        lengths = np.array([len(ctx) for ctx in contexts])
+        budgets = np.minimum(limits, self.config["max_seq_len"] - lengths - 3)
+        if np.any(budgets < 1):
+            raise ValueError("Audio prefix exceeds decoder context capacity")
+        width = int(max(lengths))
+        rows = list(range(len(contexts)))
+        batch = np.zeros((len(rows), width, contexts[0].shape[-1]), dtype=np.float32)
+        for i, ctx in enumerate(contexts):
+            batch[i, -len(ctx):] = ctx
+        padding = width - lengths
+        tokens = np.full((len(rows), 1), self.config["bos_idx"], dtype=np.int64)
+        generated = [[] for _ in rows]
+        reasons = ["max_new_tokens" if b == m else "context_limit" for b, m in zip(budgets, limits)]
+        replay = []
+        decoder = self.onnx.batch_decoder(np.max(lengths + budgets))
+        cache, past = None, 0
+        while rows:
+            logits, cache = decoder.run_batch(batch, tokens, cache, padding, past)
+            if not np.isfinite(logits).all():
+                raise RuntimeError("Decoder produced non-finite logits")
+            past += batch.shape[1] + 1
+            active, next_tokens = [], []
+            for slot, row in enumerate(rows):
+                if self.onnx.precision == "bf16" and _bf16_near_tie(
+                        logits[slot], generated[row], penalty):
+                    replay.append(row)
+                    continue
+                token = _next_token(logits[slot:slot + 1], generated[row], penalty)
+                if token == self.config["eos_idx"]:
+                    reasons[row] = "eos"
+                    continue
+                generated[row].append(token)
+                if len(generated[row]) < budgets[row]:
+                    active.append(slot)
+                    next_tokens.append(token)
+            if not active:
+                break
+            if len(active) < len(rows):
+                cache = decoder.select_cache_rows(cache, active)
+                padding = padding[active]
+                rows = [rows[slot] for slot in active]
+            batch = np.empty((len(rows), 0, batch.shape[2]), dtype=np.float32)
+            tokens = np.asarray(next_tokens, dtype=np.int64)[:, None]
+        del cache
+        results = [LLMTranscription(self.tokenizer.decode(ids), ids, reason)
+                   for ids, reason in zip(generated, reasons)]
+        for row in replay:
+            results[row] = self._decode_onnx_context(contexts[row][None], limits[row], penalty)
+        return results
+
     def _check_request(self, max_new_tokens, repetition_penalty, beam_size=1,
                        length_norm=False):
         if getattr(self, "closed", False):
             raise RuntimeError("This OmniASRLLM model is closed")
         repetition_penalty = _check_repetition_penalty(repetition_penalty)
-        beam_size = _check_beam_size(beam_size)
+        beam_size = check_beam_size(beam_size)
         check_flag("length_norm", length_norm)
-        if (
-            not isinstance(max_new_tokens, int)
-            or isinstance(max_new_tokens, bool)
-            or max_new_tokens < 1
-        ):
-            raise ValueError("max_new_tokens must be a positive integer")
+        max_new_tokens = check_positive_integer("max_new_tokens", max_new_tokens)
         return max_new_tokens, repetition_penalty, beam_size
 
     @staticmethod
@@ -513,7 +658,7 @@ class OmniASRLLM:
                                                  result.stop_reason))
         reasons = [chunk.stop_reason for chunk in results if chunk.stop_reason != "eos"]
         return LLMTranscription(
-            " ".join(chunk.text for chunk in results if chunk.text),
+            " ".join(text for chunk in results if (text := chunk.text.strip())),
             [token for chunk in results for token in chunk.token_ids],
             reasons[0] if reasons else "eos",
             tuple(results),
@@ -590,6 +735,11 @@ class OmniASRLLM:
         if language is not None:
             context = np.array(context, copy=True)
             context[:, -1] = language
+        return self._decode_onnx_context(context, max_new_tokens, repetition_penalty,
+                                         beam_size=beam_size, length_norm=length_norm)
+
+    def _decode_onnx_context(self, context, max_new_tokens, repetition_penalty, *,
+                             beam_size=1, length_norm=False):
         budget = min(max_new_tokens, self.config["max_seq_len"] - context.shape[1] - 3)
         if budget < 1:
             raise ValueError("Audio prefix exceeds decoder context capacity")

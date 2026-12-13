@@ -1,0 +1,31 @@
+{
+  "model": "EmreAkgul/omniASR-LLM-1B-v2-ONNX",
+  "revision": "7a433ea964bb70050400ad668e61c73ffc3883ae",
+  "precision": "fp32",
+  "sample": "en_us_10233995782544396174.flac",
+  "clip_samples": [
+    69120,
+    34560
+  ],
+  "low_memory": true,
+  "stop_reasons": [
+    "eos",
+    "eos"
+  ],
+  "token_counts": [
+    86,
+    47
+  ],
+  "batch_matches_serial": [
+    true,
+    true
+  ],
+  "backend": "onnxruntime",
+  "onnxruntime": "1.23.2",
+  "device": "cpu",
+  "threads": 4,
+  "language": "eng_Latn",
+  "token_budget": 128,
+  "sample_rate": 16000,
+  "protocol": "Compare the original single-clip decoder with the published batched decoder on the full English FLEURS fixture and its first half."
+}
