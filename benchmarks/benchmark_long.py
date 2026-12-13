@@ -144,7 +144,7 @@ def run_case(args, spec, input_file, sample):
             torch.set_num_threads(args.threads)
             dtype = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}[precision]
             # Greedy beam width and disabled compression stop to match the fast LLM settings.
-            beam = Wav2Vec2LlamaBeamSearchConfig(nbest=1, compression_window=2_147_483_647)
+            beam = Wav2Vec2LlamaBeamSearchConfig(nbest=1, compression_threshold=float("inf"))
             model = ASRInferencePipeline(card, device=device, dtype=dtype, beam_search_config=beam)
             identity = {"model_card": card}
             batching_supported = True
