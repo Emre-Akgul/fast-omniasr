@@ -32,6 +32,7 @@ def test_finished_rows_leave_the_cache_and_results_keep_input_order():
 
     model.onnx = SimpleNamespace(precision="fp32", run_batch=run_batch,
                                  select_cache_rows=lambda cache, rows: [v[rows] for v in cache])
+    model.onnx.batch_decoder = lambda _: model.onnx
     contexts = [np.full((n, 1), value) for value, n in [(1, 2), (2, 3), (3, 1)]]
     results = model._decode_batch(contexts, [4, 8, 1], 1)
     assert calls == [3, 1]
@@ -86,6 +87,7 @@ def test_bf16_tie_replays_only_the_uncertain_row_from_its_unpadded_context():
     model.tokenizer = SimpleNamespace(decode=str)
     scores = np.array([[1, 1, 0], [0, 0, 4]], dtype=np.float32)
     model.onnx = SimpleNamespace(precision="bf16", run_batch=lambda *args: (scores, []))
+    model.onnx.batch_decoder = lambda _: model.onnx
     contexts = [np.ones((1, 1)), np.ones((2, 1))]
     calls = []
 
