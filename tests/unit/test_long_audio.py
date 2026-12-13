@@ -60,10 +60,10 @@ def test_fractional_chunk_lengths_keep_correct_times():
         (0, 0.25), (0.25, 0.5), (0.5, 0.75), (0.75, 1)]
 
 
-def test_conversion_is_opt_in_like_the_strict_api():
+def test_long_audio_has_a_strict_mode():
     with pytest.raises(ValueError, match="convert_audio=True"):
-        prepare_chunks(np.zeros((16000, 2), np.float32))
-    assert len(prepare_chunks(np.zeros((16000, 2), np.float32), convert_audio=True)) == 1
+        prepare_chunks(np.zeros((16000, 2), np.float32), convert_audio=False)
+    assert len(prepare_chunks(np.zeros((16000, 2), np.float32))) == 1
 
 
 def test_non_finite_audio_is_rejected():
@@ -300,3 +300,36 @@ def test_join_trims_chunk_edges_and_skips_whitespace_only_text(kind):
               if kind == "ctc" else long(model))
     assert result.text == "a b"
     assert [chunk.text for chunk in result.chunks] == chunks
+
+
+@pytest.mark.parametrize("precision", ["fp32", "bf16"])
+def test_llm_long_batch_matches_serial_and_respects_limit(precision):
+    class BatchOnnx(Onnx):
+        batched = True
+
+        def __init__(self):
+            super().__init__()
+            self.precision = precision
+            self.batch_rows = []
+
+        def encode(self, waveform):
+            context = super().encode(waveform)
+            context[:, :, 0] = 9 + self.chunk
+            return context
+
+        def batch_decoder(self, capacity):
+            return self
+
+        def run_batch(self, context, tokens, cache, padding, past):
+            self.batch_rows.append(len(tokens))
+            next_ids = context[:, -1, 0].astype(int) if not past else np.full(len(tokens), 2)
+            logits = np.zeros((len(tokens), 64), np.float32)
+            logits[np.arange(len(tokens)), next_ids] = 1
+            return logits, []
+
+    original = long(llm(), seconds=5)
+    model = llm()
+    model.onnx = BatchOnnx()
+    model.closed = False
+    assert long(model, seconds=5, batch_size=2) == original
+    assert model.onnx.batch_rows == ([2, 2, 2, 2, 1, 1] if precision == "fp32" else [])
