@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..audio import DEFAULT_CHUNK_LENGTH, load_audio, prepare_audio, prepare_chunks
+from ..audio import DEFAULT_CHUNK_LENGTH, load_audio, prepare_chunks, prepare_transcription_audio
 from ..options import (
     check_beam_size,
     check_device,
@@ -442,7 +442,7 @@ class OmniASRLLM:
         waveform = (
             load_audio(audio, convert_audio=convert_audio)
             if isinstance(audio, (str, Path))
-            else prepare_audio(audio, sample_rate, convert_audio=convert_audio)
+            else prepare_transcription_audio(audio, sample_rate, convert_audio=convert_audio)
         )
         if waveform.shape[1] > 30 * 16000:
             raise ValueError("This runtime supports clips of at most 30 seconds")
@@ -481,7 +481,7 @@ class OmniASRLLM:
             try:
                 audio = (load_audio(clip, convert_audio=convert_audio)
                          if isinstance(clip, (str, Path))
-                         else prepare_audio(clip, sample_rate, convert_audio=convert_audio))
+                         else prepare_transcription_audio(clip, sample_rate, convert_audio=convert_audio))
                 if audio.shape[1] > 30 * 16000:
                     raise ValueError("This runtime supports clips of at most 30 seconds")
             except (OSError, RuntimeError, TypeError, ValueError) as exc:

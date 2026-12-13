@@ -7,8 +7,8 @@ from .audio import (
     DEFAULT_CHUNK_LENGTH,
     SAMPLE_RATE,
     load_audio,
-    prepare_audio,
     prepare_chunks,
+    prepare_transcription_audio,
     silence_before,
 )
 from .beam_search import BeamSearchDecoder
@@ -225,7 +225,7 @@ class OmniASR:
         `decoder` is as for transcribe()."""
         check_flag("word_timestamps", word_timestamps)
         _check_decoder(decoder)
-        return self._transcribe(prepare_audio(waveform, sample_rate,
+        return self._transcribe(prepare_transcription_audio(waveform, sample_rate,
                                               convert_audio=convert_audio), word_timestamps,
                                 decoder)
 
@@ -249,7 +249,7 @@ class OmniASR:
         _check_decoder(decoder)
         clips = [load_audio(audio, convert_audio=convert_audio)
                  if isinstance(audio, (str, Path))
-                 else prepare_audio(audio, sample_rate, convert_audio=convert_audio)
+                 else prepare_transcription_audio(audio, sample_rate, convert_audio=convert_audio)
                  for audio in audios]
         return self._transcribe_many(clips, word_timestamps, batch_size, decoder)
 
