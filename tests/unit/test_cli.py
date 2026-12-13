@@ -441,3 +441,10 @@ def test_cli_batch_isolates_file_errors(ctc, capsys):
     assert code == 1
     failed, valid = lines(capsys)
     assert failed["path"] == "missing.wav" and valid["text"] == "text of b.wav"
+
+
+def test_confidence_json_is_opt_in(ctc, capsys):
+    ctc.transcribe = lambda path, **kw: Transcription(
+        "word", (1,), (1, 1, 2), token_probabilities=(0.75,), avg_logprob=-0.28768)
+    assert run("transcribe", "a.wav", "--model", "m", "--confidence", "--json") == 0
+    assert lines(capsys)[0]["token_probabilities"] == [0.75]

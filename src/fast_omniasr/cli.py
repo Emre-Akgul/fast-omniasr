@@ -68,6 +68,8 @@ def _load(args):
 def _request(args) -> tuple[bool, dict]:
     """Whether to use transcribe_long, and its keyword arguments."""
     request = {"convert_audio": args.convert_audio}
+    if args.confidence:
+        request["confidence"] = True
     if args.kind == "ctc":
         request["word_timestamps"] = args.word_timestamps
         decoder = _decoder(args)
@@ -123,9 +125,10 @@ def _subtitles(result, output_format: str) -> str:
     return ("WEBVTT\n\n" if output_format == "vtt" else "") + "".join(cues)
 
 
-def _render_result(path, result, output_format, label):
+def _render_result(path, result, output_format, label, confidence):
     if output_format == "json":
-        return json.dumps({"path": path, **asdict(result)}, ensure_ascii=False, default=str) + "\n"
+        fields = asdict(result) if confidence else asdict(result, dict_factory=_unscored_fields)
+        return json.dumps({"path": path, **fields}, ensure_ascii=False, default=str) + "\n"
     if output_format in {"srt", "vtt"}:
         return _subtitles(result, output_format)
     text = f"{path}: {result.text}\n" if label else f"{result.text}\n"
@@ -163,6 +166,11 @@ def _results(model, paths, long, request, batch_size):
             yield path, None, exc
         else:
             yield path, result, None
+def _unscored_fields(items):
+    added = {"token_probabilities", "token_logprobs", "avg_logprob", "probability"}
+    return {key: value for key, value in items if key not in added}
+
+
 
 
 def _transcribe(args) -> int:
@@ -191,7 +199,7 @@ def _transcribe(args) -> int:
                 if error is not None:
                     raise error
                 content = _render_result(path, result, output_format,
-                                         output_dir is None and len(args.audio) > 1)
+                                         output_dir is None and len(args.audio) > 1, args.confidence)
                 if output_dir is None:
                     print(content, end="", flush=True)
                 else:
@@ -338,6 +346,7 @@ def build_parser() -> argparse.ArgumentParser:
     transcribe.add_argument("--chunk-length", type=float, help="seconds; implies --long")
     transcribe.add_argument("--vad", action="store_true",
                             help="cut at silence with Silero VAD; implies --long")
+    transcribe.add_argument("--confidence", action="store_true", help="include token confidence scores")
     transcribe.add_argument("--word-timestamps", action="store_true", help="CTC only")
     transcribe.add_argument("--lang", help="LLM only: language code such as eng_Latn")
     transcribe.add_argument("--max-new-tokens", type=int, help="LLM only")

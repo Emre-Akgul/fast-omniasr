@@ -304,6 +304,17 @@ for the longest requested prefix plus its
 token budget. Keep budgets close to expected output lengths to limit memory.
 [Shared-cache benchmark](benchmarks/llm_300m_v2_shared_cache_probe.json).
 
+Pass `confidence=True` to the single-clip, batched, or long-form API to
+collect model scores. CTC reports `token_probabilities` from each emitted
+token's first aligned frame and `avg_logprob` over those tokens. With
+`word_timestamps=True`, each word's `probability` is the arithmetic mean of its
+tokens' probabilities. LLM reports `token_logprobs` for the emitted tokens,
+excluding EOS, and their mean as `avg_logprob`. Greedy and beam scores include
+the repetition penalty. Long-form results also include scores on each chunk.
+Empty output has no average. The scores describe token likelihood under the model.
+
+Use `--confidence --json` to include the same fields in CLI output.
+
 The LLM's output is the model's own, repeats included: nothing is detected or filtered. On audio with no speech it can loop until `max_new_tokens`, which `stop_reason` reports. To discourage that, pass `repetition_penalty`, which works as in faster-whisper: `model.transcribe(audio, lang="eng_Latn", repetition_penalty=1.1)`. Values above 1 penalize tokens already generated, and the default of 1 changes nothing.
 
 Use it only where loops are the bigger problem, because it can damage real transcripts. On the test clips, 1.1 and 1.2 ended the loops on silence and hum and left a single English sentence unchanged, even said four times, but they changed the text of a two-language clip. EOS is never penalized, so wherever a repeated token only narrowly beats it, the transcript ends there: on a 30-second clip, both values dropped the second sentence, about 40% of the output. It applies to the LLM only: CTC has no generation loop.
