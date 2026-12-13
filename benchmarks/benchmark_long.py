@@ -9,6 +9,7 @@ has been published, together with the matching --ctc-revision.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -56,9 +57,11 @@ def prepare_recording(args):
     args.work_dir.mkdir(parents=True, exist_ok=True)
     path = args.work_dir / "fleurs-english-long.wav"
     references, clip_ids = [], []
+    digest = hashlib.sha256()
     with sf.SoundFile(path, "w", samplerate=SAMPLE_RATE, channels=1, subtype="FLOAT") as output:
         for audio, utterance in cycle(zip(chunks, english["utterances"], strict=True)):
             output.write(audio)
+            digest.update(audio.astype("<f4", copy=False).tobytes())
             references.append(utterance["reference"])
             clip_ids.append(utterance["file_name"])
             if len(references) * CHUNK_SECONDS >= args.seconds:
@@ -66,7 +69,8 @@ def prepare_recording(args):
     return {
         "dataset": manifest["dataset"], "dataset_revision": manifest["revision"],
         "split": manifest["split"], "language": english["lang"],
-        "audio_sha256": sha256(path), "seconds": len(references) * CHUNK_SECONDS,
+        "waveform_sha256": digest.hexdigest(), "sample_rate": SAMPLE_RATE,
+        "seconds": len(references) * CHUNK_SECONDS,
         "chunk_seconds": CHUNK_SECONDS, "clips": clip_ids, "references": references,
     }, path
 
@@ -114,6 +118,8 @@ def run_case(args, spec, input_file, sample):
             model_type = OmniASRLLM if is_llm else OmniASR
             revision = args.llm_revision if is_llm else args.ctc_revision
             load_options = {"device": device, "precision": precision, "threads": args.threads}
+            if is_llm:
+                load_options["low_memory"] = args.llm_low_memory
             if not is_llm and args.ctc_batch_export:
                 bundle = args.ctc_batch_export
                 graph = (bundle if precision == "fp32" else bundle / precision) / "model.onnx"
@@ -180,6 +186,7 @@ def run_case(args, spec, input_file, sample):
         "peak_rss_mib": peak_rss_mib(), "peak_device_mib": sampler.peak if sampler else None,
         "wer_pct": accuracy["wer"], "cer_pct": accuracy["cer"], "transcripts": transcripts,
         "stop_reasons": stop_reasons, "versions": package_versions(),
+        "low_memory": args.llm_low_memory if is_llm and engine == "fast-omniasr" else False,
     }
 
 
@@ -218,6 +225,8 @@ def main():
                         default=["fp32", "fp16", "bf16"])
     parser.add_argument("--batch-sizes", nargs="+", type=int, default=[1, 4])
     parser.add_argument("--include-int8", action="store_true")
+    parser.add_argument("--llm-low-memory", action="store_true",
+                        help="reload fast-omniasr LLM sessions in phases to reduce peak device memory")
     parser.add_argument("--seconds", type=int, default=600)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--repeats", type=int, default=1)
@@ -242,16 +251,20 @@ def main():
     report = {"format": 1, "sample": sample, "cpu_architecture": platform.machine(),
               "logical_cpu_count": os.cpu_count(), "max_new_tokens": args.max_new_tokens, "results": []}
     case_file = args.work_dir / "case.json"
-    for spec in configurations(args):
+    for index, spec in enumerate(configurations(args)):
         case_file.unlink(missing_ok=True)
         cmd = [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:], "--case", *map(str, spec)]
         print("Running", *spec, file=sys.stderr, flush=True)
         run = subprocess.run(cmd, check=False, capture_output=True, text=True)
         if run.returncode or not case_file.exists():
-            # Error logs may contain product names or local paths, so keep them outside the report.
-            sys.stderr.write(run.stderr)
+            log = args.work_dir / f"case-{index}.log"
+            log.write_text(run.stderr, encoding="utf-8")
+            print(f"Case failed. See {log}.", file=sys.stderr)
             row = dict(zip(("engine", "model", "device", "precision", "batch_size"), spec, strict=True))
-            row["error"] = f"benchmark process exited with status {run.returncode}"
+            error = run.stderr.lower()
+            row["error"] = ("memory allocation failed" if any(s in error for s in
+                            ("out of memory", "failed to allocate memory", "memoryerror"))
+                            else f"benchmark process exited with status {run.returncode}")
         else:
             row = json.loads(case_file.read_text(encoding="utf-8"))
         report["results"].append(row)
