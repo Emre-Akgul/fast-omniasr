@@ -4,29 +4,39 @@ A standalone inference runtime for [Meta's Omnilingual ASR](https://github.com/f
 
 ## Benchmark
 
-The table shows FP32 CTC transcription of a ten-minute recording assembled from pinned
-English FLEURS test clips, using the 300M v2 checkpoint and one chunk per batch. Each
-runtime read the same audio and decoded the same 20-second spans. Timing is one complete
-transcription pass and excludes model loading. Peak memory is measured per process.
+We transcribed the same ten-minute recording with the published 300M v2 models and
+upstream omnilingual-asr. The recording was assembled from pinned English FLEURS
+clips and split into 20-second spans. Wall time covers one complete transcription
+pass. Model loading is measured separately. Memory is peak usage per process.
 
-| Runtime | Device | WER | Time | Peak RSS | Peak device memory |
-| --- | --- | ---: | ---: | ---: | ---: |
-| fast-omniasr | CPU | 21.41% | 184.50 s | 2,301 MiB | — |
-| upstream | CPU | 21.41% | 272.11 s | 2,923 MiB | — |
-| fast-omniasr | CUDA | 21.41% | 7.89 s | 1,713 MiB | 2,182 MiB |
-| upstream | CUDA | 21.41% | 7.73 s | 1,903 MiB | 2,040 MiB |
+| Model | Runtime | Device | Precision | Batch | WER | Time | Peak RSS | Peak device memory |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| CTC | fast-omniasr batch export | CPU | FP32 | 1 | 21.41% | 33.51 s | 2,176 MiB | — |
+| CTC | fast-omniasr batch export | CPU | FP32 | 4 | 21.41% | 38.57 s | 4,746 MiB | — |
+| CTC | fast-omniasr | CPU | FP32 | 1 | 21.41% | 22.58 s | 2,324 MiB | — |
+| CTC | fast-omniasr | CPU | INT8 | 1 | 21.56% | 11.47 s | 1,270 MiB | — |
+| CTC | fast-omniasr batch export | CUDA | FP32 | 1 | 21.41% | 2.38 s | 1,650 MiB | 2,498 MiB |
+| CTC | fast-omniasr batch export | CUDA | FP32 | 4 | 21.41% | 2.27 s | 1,910 MiB | 3,546 MiB |
+| CTC | fast-omniasr | CUDA | FP32 | 1 | 21.41% | 1.95 s | 1,663 MiB | 2,502 MiB |
+| CTC | upstream | CUDA | FP32 | 1 | 21.41% | 2.23 s | 2,132 MiB | 2,388 MiB |
+| LLM | fast-omniasr | CUDA | FP32 | 1 | 10.62% | 52.63 s | 4,606 MiB | 9,696 MiB |
+| LLM | fast-omniasr | CUDA | FP32 | 4 | 10.62% | 32.22 s | 1,401 MiB | 15,852 MiB |
+| LLM | upstream | CUDA | FP32 | 1 | 10.62% | 56.89 s | 7,116 MiB | 7,902 MiB |
+| LLM | upstream | CUDA | FP32 | 4 | 10.62% | 28.25 s | 7,116 MiB | 11,770 MiB |
 
-The [JSON results](benchmarks/long_form.json) include CUDA FP16 and BF16, requested
-batches of four, and the CPU upstream batch-four run that exited without a result.
-The published CTC ONNX graph decodes serially even when the requested batch size is
-four. The benchmark matrix also supports the LLM runtime and CPU INT8.
+The [full JSON report](benchmarks/long_form.json) includes the FP16 and BF16 cases,
+serial and batched transcripts, model revisions, and the recording checksum. The
+published CTC ONNX graph runs serially with either requested batch size. Rows labeled
+`fast-omniasr batch export` use a separate batch-capable graph.
+
+The linked report currently contains 38 of the 52 planned cases. The remaining cases are still running.
 
 ```bash
 python benchmarks/benchmark_long.py --output benchmarks/long_form.json
 ```
 
 See the [benchmark notes](benchmarks/README.md#ten-minute-transcription-comparison)
-for dependencies, preprocessing and the batch-enabled CTC export option. See
+for dependencies, preprocessing, and the CPU INT8 and batch-export commands. See
 [Performance and accuracy](#performance-and-accuracy) for the separate TensorRT results.
 
 ## Installation
