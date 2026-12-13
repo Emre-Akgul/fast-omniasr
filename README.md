@@ -313,6 +313,32 @@ model = OmniASR("omniasr_fp16.engine", "omniASR_tokenizer_written_v2.model", bac
 `backend` defaults to `"onnx"` and is never inferred from the file extension. The TensorRT backend binds reusable device buffers sized to the engine's profile maximum and runs inference with `set_tensor_address` + `execute_async_v3` on its own CUDA stream via `cuda-python` — buffers are allocated once and reused across calls; a length outside the engine's `[min, max]` profile raises `ValueError` before touching the GPU. It runs on the CUDA device given by `device_index` (default: the current device), so `device` must be omitted or `"cuda"` and `threads` must be omitted; options a backend would ignore raise `ValueError` instead. `device` (`"cpu"`/`"cuda"`) and `threads` (a positive integer, default 4) are validated the same way for the ONNX CTC and LLM runtimes; the TorchScript LLM baseline rejects `threads` and `low_memory`. `device_index` picks the GPU, as in faster-whisper: `OmniASR(..., device="cuda", device_index=1)`, `OmniASR.from_pretrained(..., device="cuda", device_index=1)` (or `backend="tensorrt"`) and `OmniASRLLM.from_pretrained(..., device="cuda", device_index=1)`, or `--device-index` on the command line. It sets ONNX Runtime's `device_id`, keeps the LLM's GPU-resident K/V cache on that GPU, and builds, caches and loads TensorRT engines on it. When TensorRT switches devices it returns the calling thread to its previous device only if that device was already in use, so a process pinned to GPU 1 doesn't also open a context on GPU 0; a thread that had not chosen a GPU is left on `device_index`. The default (`None`) is GPU 0 for ONNX Runtime and the current CUDA device for TensorRT, as before. It needs `device="cuda"`, and an index with no GPU behind it raises an error.
 </details>
 
+### LLM decoding safeguards
+
+Pass `safeguards` to LLM `transcribe`, `transcribe_batch`, or `transcribe_long`.
+The same settings apply to every clip or long-form chunk.
+
+```python
+from fast_omniasr.llm import DecodingSafeguards
+
+checks = DecodingSafeguards(
+    no_repeat_ngram_size=3,
+    compression_ratio_threshold=2.4,
+    avg_logprob_threshold=-1.0,
+    fallback_beam_size=2,
+)
+result = model.transcribe_long("meeting.wav", lang="eng_Latn", safeguards=checks)
+for chunk in result.chunks:
+    print(chunk.safeguards_triggered, chunk.fallback_used)
+```
+
+The n-gram guard prevents repeated sequences of generated tokens. The compression
+ratio is UTF-8 text bytes divided by its zlib-compressed size. The average log
+probability is over emitted tokens, excluding EOS, and is unavailable for empty
+transcripts. A threshold can flag a result or, with `fallback_beam_size`, retry a
+flagged greedy clip once with beam search and return the retry. The result records
+which checks fired. These options are all opt-in.
+
 ## Export and engine building
 
 <details>

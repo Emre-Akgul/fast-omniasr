@@ -99,7 +99,12 @@ def _decoder(args):
 
 def _unscored_fields(items):
     added = {"token_probabilities", "token_logprobs", "avg_logprob", "probability"}
-    return {key: value for key, value in items if key not in added}
+    return _unguarded_fields((key, value) for key, value in items if key not in added)
+
+
+def _unguarded_fields(items):
+    return {key: value for key, value in items
+            if key not in ("safeguards_triggered", "fallback_used") or value}
 
 
 def _print_text(path: str, result, many: bool) -> None:
@@ -123,7 +128,7 @@ def _transcribe(args) -> int:
                 print(f"error: {path}: {exc}", file=sys.stderr, flush=True)
                 continue
             if args.json:
-                fields = asdict(result) if args.confidence else asdict(result, dict_factory=_unscored_fields)
+                fields = asdict(result, dict_factory=_unguarded_fields if args.confidence else _unscored_fields)
                 _write_json({"path": path, **fields})
             else:
                 _print_text(path, result, len(args.audio) > 1)
