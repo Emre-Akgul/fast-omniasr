@@ -58,3 +58,5 @@ jobs:
         run: python -m pytest tests/integration/test_tensorrt_fleurs.py -v -rs
       - name: Shared KV cache FP16 speech parity
         run: python -m pytest tests/integration/test_llm_shared_cache_real.py -v -rs
+      - name: Batched LLM parity on published bundles
+        run: python -m pytest tests/integration/test_llm_batch_real.py -m cuda -v -rs

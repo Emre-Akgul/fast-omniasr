@@ -207,3 +207,23 @@ def test_ctc_entry_points_are_strict_unless_asked(tmp_path):
 def test_conversion_arguments_are_keyword_only():
     with pytest.raises(TypeError):
         _model().transcribe_numpy(np.zeros(800), 16000, True)
+
+
+def test_clip_apis_reuse_prepared_quiet_audio():
+    from fast_omniasr.llm import OmniASRLLM
+
+    waveform = np.linspace(-1e-4, 1e-4, 800, dtype=np.float32)
+    prepared = prepare_audio(waveform)
+    assert not np.array_equal(prepared, prepare_audio(prepared[0]))
+
+    ctc = _model()
+    raw = ctc.transcribe_numpy(waveform)
+    assert ctc.transcribe_numpy(prepared).token_ids == raw.token_ids
+    assert ctc.transcribe_batch([prepared])[0].token_ids == raw.token_ids
+    for seen in ctc.backend.seen:
+        np.testing.assert_array_equal(seen, prepared)
+
+    llm = object.__new__(OmniASRLLM)
+    llm._decode = lambda waveform, *_: waveform
+    with pytest.warns(UserWarning, match="lang"):
+        np.testing.assert_array_equal(llm.transcribe(prepared), prepared)
