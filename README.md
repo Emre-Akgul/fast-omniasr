@@ -234,8 +234,10 @@ results = model.transcribe_batch(["short.wav", "long.wav"], lang="eng_Latn",
 ```
 
 Bundles with `decoder_batched.onnx` encode each clip individually and decode the
-left-padded prefixes together. Memory scales with the longest prefix and the number
-of clips supplied. The fp16 and bf16 variants store K/V tensors as float16, halving
+left-padded prefixes together. Pass `batch_size=4` to limit decoding to four clips
+at a time. With a limit, clips of similar duration are grouped and results are
+returned in input order. Cache memory scales with the longest prefix and the number
+of clips in each group. Prepared waveforms for the request are held in host memory. The fp16 and bf16 variants store K/V tensors as float16, halving
 the bytes held per cached position. In bf16, batching can change close token scores.
 When the top two scores are within two bf16 units in the last place, the runtime
 replays that clip from its encoded prefix on the original decoder. This costs an
