@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ._confidence import token_log_probability
 from .audio import (
     DEFAULT_CHUNK_LENGTH,
     SAMPLE_RATE,
@@ -40,6 +41,7 @@ class Word:
     start: float  # seconds into the audio
     end: float
     word: str
+    probability: float | None = None
 
 
 @dataclass(frozen=True)
@@ -50,6 +52,8 @@ class TranscriptionChunk(TranscriptionChunkResult):
     token_ids: tuple[int, ...]
     words: tuple[Word, ...] = ()  # set by word_timestamps=True
     token_times: tuple[tuple[float, float], ...] = ()
+    token_probabilities: tuple[float, ...] = ()
+    avg_logprob: float | None = None
 
 
 @dataclass(frozen=True)
@@ -60,6 +64,8 @@ class Transcription(TranscriptionResult):
     chunks: tuple[TranscriptionChunk, ...] = ()  # set by transcribe_long
     words: tuple[Word, ...] = ()  # set by word_timestamps=True
     token_times: tuple[tuple[float, float], ...] = ()  # (start, end) of each of token_ids
+    token_probabilities: tuple[float, ...] = ()
+    avg_logprob: float | None = None
 
 
 def _frame_time(frame: int) -> float:
@@ -74,8 +80,8 @@ def _shifted(start: float, end: float, spans) -> tuple[float, float]:
 
 def _to_recording(result: Transcription, spans) -> Transcription:
     """Move a chunk's times to the recording it was cut from."""
-    words = tuple(Word(*_shifted(word.start, word.end, spans), word.word)
-                  for word in result.words)
+    words = tuple(replace(word, start=start, end=end) for word in result.words
+                  for start, end in [_shifted(word.start, word.end, spans)])
     times = tuple(_shifted(*token, spans) for token in result.token_times)
     return replace(result, words=words, token_times=times)
 
@@ -157,14 +163,16 @@ class OmniASR:
         return getattr(self.backend, "closed", False)
 
     def _transcribe(self, audio: np.ndarray, word_timestamps: bool = False,
-                    decoder: BeamSearchDecoder | None = None) -> Transcription:
+                    decoder: BeamSearchDecoder | None = None,
+                    confidence: bool = False) -> Transcription:
         if self.closed:
             raise RuntimeError("This OmniASR model is closed")
-        return self._decode(audio, self.backend.infer(audio), word_timestamps, decoder)
+        return self._decode(audio, self.backend.infer(audio), word_timestamps, decoder, confidence)
 
     def _transcribe_many(self, audios: list[np.ndarray], word_timestamps: bool,
                          batch_size: int,
-                         decoder: BeamSearchDecoder | None = None) -> list[Transcription]:
+                         decoder: BeamSearchDecoder | None = None,
+                         confidence: bool = False) -> list[Transcription]:
         """Transcribe normalized clips in batches of up to `batch_size`, returned in order.
         For batches, clips are sorted by length first, so each batch holds clips of similar length and
         little padding. Backends without infer_batch() run the clips one by one."""
@@ -182,33 +190,43 @@ class OmniASR:
             else:
                 logits = infer_batch([audios[index] for index in group])
             for index, row in zip(group, logits, strict=True):
-                results[index] = self._decode(audios[index], row, word_timestamps, decoder)
+                results[index] = self._decode(audios[index], row, word_timestamps, decoder, confidence)
         return results
 
     def _decode(self, audio: np.ndarray, logits: np.ndarray, word_timestamps: bool,
-                decoder: BeamSearchDecoder | None = None) -> Transcription:
-        if not word_timestamps:
+                decoder: BeamSearchDecoder | None = None,
+                    confidence: bool = False) -> Transcription:
+        if not word_timestamps and not confidence:
             ids = (greedy_token_ids(logits) if decoder is None
                    else decoder.token_ids(logits, self.tokenizer))
             return Transcription(self.tokenizer.decode(ids), tuple(ids), tuple(logits.shape))
         tokens = (greedy_tokens(logits) if decoder is None
                   else decoder.tokens(logits, self.tokenizer))
-        if logits.shape[1] != (audio.shape[-1] - FRAME_WINDOW) // FRAME_STRIDE + 1:
-            raise ValueError(f"word_timestamps needs a model with {FRAME_STRIDE} samples per "
-                             f"frame, but {audio.shape[-1]} samples gave "
-                             f"{logits.shape[1]} frames")
-        ids = [token for token, _, _ in tokens]
-        times = tuple((_frame_time(start), _frame_time(end)) for _, start, end in tokens)
-        words = tuple(Word(times[word[0]][0], times[word[-1]][1],
-                           self.tokenizer.decode([ids[index] for index in word]).strip())
-                      for word in self.tokenizer.split_words(ids))
-        return Transcription(self.tokenizer.decode(ids), tuple(ids), tuple(logits.shape),
-                             words=words, token_times=times)
+        ids = tuple(token for token, _, _ in tokens)
+        logprobs = [token_log_probability(logits[0, start], token)
+                    for token, start, _ in tokens] if confidence else []
+        probs = tuple(np.exp(logprobs).tolist()) if logprobs else ()
+        mean = float(np.mean(logprobs)) if logprobs else None
+        times, words = (), ()
+        if word_timestamps:
+            if logits.shape[1] != (audio.shape[-1] - FRAME_WINDOW) // FRAME_STRIDE + 1:
+                raise ValueError(f"word_timestamps needs a model with {FRAME_STRIDE} samples per "
+                                 f"frame, but {audio.shape[-1]} samples gave "
+                                 f"{logits.shape[1]} frames")
+            times = tuple((_frame_time(start), _frame_time(end)) for _, start, end in tokens)
+            words = tuple(Word(times[word[0]][0], times[word[-1]][1],
+                               self.tokenizer.decode([ids[index] for index in word]).strip(),
+                               float(np.mean([probs[index] for index in word])) if probs else None)
+                          for word in self.tokenizer.split_words(ids))
+        return Transcription(self.tokenizer.decode(ids), ids, tuple(logits.shape),
+                             words=words, token_times=times,
+                             token_probabilities=probs, avg_logprob=mean)
 
     def transcribe(self, audio: AudioSource | np.ndarray | None = None, *,
                    sample_rate: int = SAMPLE_RATE, convert_audio: bool = True,
                    word_timestamps: bool = False,
                    decoder: BeamSearchDecoder | None = None,
+                   confidence: bool = False,
                    path: AudioSource | None = None) -> Transcription:
         """Transcribe a file, binary stream, or waveform array at `sample_rate`.
         Downmix and resample by default. Set `convert_audio=False` to require mono 16 kHz audio.
@@ -224,25 +242,28 @@ class OmniASR:
         if audio is None:
             raise TypeError("transcribe() requires audio")
         check_flag("word_timestamps", word_timestamps)
+        check_flag("confidence", confidence)
         _check_decoder(decoder)
         waveform = (load_audio(audio, convert_audio=convert_audio) if is_audio_source(audio)
                     else prepare_transcription_audio(audio, sample_rate, convert_audio=convert_audio))
-        return self._transcribe(waveform, word_timestamps, decoder)
+        return self._transcribe(waveform, word_timestamps, decoder, confidence)
 
     def transcribe_numpy(self, waveform: np.ndarray, sample_rate: int = 16000,
                          *, convert_audio: bool = True,
                          word_timestamps: bool = False,
-                         decoder: BeamSearchDecoder | None = None) -> Transcription:
+                         decoder: BeamSearchDecoder | None = None,
+                         confidence: bool = False) -> Transcription:
         """Deprecated alias for `transcribe(waveform, sample_rate=sample_rate)`."""
         warnings.warn("transcribe_numpy() is deprecated. Use transcribe(waveform, sample_rate=...).",
                       DeprecationWarning, stacklevel=2)
         return self.transcribe(waveform, sample_rate=sample_rate, convert_audio=convert_audio,
-                               word_timestamps=word_timestamps, decoder=decoder)
+                               word_timestamps=word_timestamps, decoder=decoder, confidence=confidence)
 
     def transcribe_batch(self, audios, sample_rate: int = 16000, *,
                          batch_size: int = DEFAULT_BATCH_SIZE, convert_audio: bool = True,
                          word_timestamps: bool = False,
-                         decoder: BeamSearchDecoder | None = None) -> list[Transcription]:
+                         decoder: BeamSearchDecoder | None = None,
+                         confidence: bool = False) -> list[Transcription]:
         """Transcribe a list of clips (file paths or waveforms at `sample_rate`), returning
         one Transcription per clip in the same order. Clips are sorted by length and run in
         zero-padded batches of up to `batch_size`; each result matches transcribing that
@@ -256,19 +277,21 @@ class OmniASR:
                             "transcribe() for a single clip")
         batch_size = check_batch_size(batch_size)
         check_flag("word_timestamps", word_timestamps)
+        check_flag("confidence", confidence)
         _check_decoder(decoder)
         clips = [load_audio(audio, convert_audio=convert_audio)
                  if is_audio_source(audio)
                  else prepare_transcription_audio(audio, sample_rate, convert_audio=convert_audio)
                  for audio in audios]
-        return self._transcribe_many(clips, word_timestamps, batch_size, decoder)
+        return self._transcribe_many(clips, word_timestamps, batch_size, decoder, confidence)
 
     def transcribe_long(self, audio: AudioSource | np.ndarray, sample_rate: int = 16000, *,
                         chunk_length: float = DEFAULT_CHUNK_LENGTH,
                         convert_audio: bool = True, vad_filter: bool = False,
                         vad_options=None, word_timestamps: bool = False,
                         batch_size: int = 1,
-                        decoder: BeamSearchDecoder | None = None) -> Transcription:
+                        decoder: BeamSearchDecoder | None = None,
+                    confidence: bool = False) -> Transcription:
         """Transcribe a recording of any length by cutting it every `chunk_length` seconds
         and joining the text in order. Chunks don't overlap and nothing is reconciled across
         a cut, so a word on a boundary can be damaged; `.chunks` has each chunk's times and
@@ -291,24 +314,31 @@ class OmniASR:
         if self.closed:
             raise RuntimeError("This OmniASR model is closed")
         check_flag("word_timestamps", word_timestamps)
+        check_flag("confidence", confidence)
         batch_size = check_batch_size(batch_size)
         _check_decoder(decoder)
         pieces = prepare_chunks(audio, sample_rate, chunk_length=chunk_length,
                                 convert_audio=convert_audio, vad_filter=vad_filter,
                                 vad_options=vad_options)
         results = self._transcribe_many([chunk.audio for chunk in pieces], word_timestamps,
-                                        batch_size, decoder)
+                                        batch_size, decoder, confidence)
         chunks = [(chunk.start, chunk.end, _to_recording(result, chunk.spans))
                   for chunk, result in zip(pieces, results, strict=True)]
+        probabilities = tuple(prob for *_, result in chunks for prob in result.token_probabilities)
         return Transcription(
             " ".join(text for *_, result in chunks if (text := result.text.strip())),
             tuple(token for *_, result in chunks for token in result.token_ids),
             chunks[-1][2].logits_shape if chunks else (),
             tuple(TranscriptionChunk(start, end, result.text, result.token_ids, result.words,
-                                     result.token_times)
+                                     result.token_times, result.token_probabilities,
+                                     result.avg_logprob)
                   for start, end, result in chunks),
             tuple(word for *_, result in chunks for word in result.words),
             tuple(times for *_, result in chunks for times in result.token_times),
+            probabilities,
+            (sum(result.avg_logprob * len(result.token_ids) for *_, result in chunks
+                 if result.avg_logprob is not None) / len(probabilities)
+             if probabilities else None),
         )
 
     def close(self) -> None:

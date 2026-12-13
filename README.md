@@ -281,6 +281,20 @@ limits of one, two and three decoder rows produced 0.149, 0.143 and 0.150
 clips per second. All tokens and stop reasons matched serial decoding.
 [Batch-size benchmark](benchmarks/llm_300m_v2_batch_sizes.json).
 
+The CLI accepts `--batch-size` for multiple input clips or long-form chunks.
+Use `--output-format srt` or `--output-format vtt` for subtitles. Subtitles use
+chunk times, with word bounds when CTC word timestamps are enabled. For multiple
+subtitle inputs, `--output-dir` writes a separate file for each recording.
+
+```bash
+fast-omniasr transcribe first.wav second.wav --model REPO --kind llm --lang eng_Latn \
+  --batch-size 4 --output-format vtt --output-dir subtitles
+```
+
+For long recordings, set `model.transcribe_long(audio, batch_size=4)` to decode
+up to four prepared chunks together with a supported ONNX model. Greedy batching
+preserves chunk order and times. The default is one chunk at a time.
+
 On the three committed FLEURS clips with the 300M v2 fp16 model and token limits of
 4, 32 and 64, the median time for all three clips was 0.70 s batched and 0.99 s
 serially. All three token sequences and stop reasons matched. At a 1,502-position
@@ -307,6 +321,17 @@ with buffers kept on the device between decoder steps. The shared graph prealloc
 for the longest requested prefix plus its
 token budget. Keep budgets close to expected output lengths to limit memory.
 [Shared-cache benchmark](benchmarks/llm_300m_v2_shared_cache_probe.json).
+
+Pass `confidence=True` to the single-clip, batched, or long-form API to
+collect model scores. CTC reports `token_probabilities` from each emitted
+token's first aligned frame and `avg_logprob` over those tokens. With
+`word_timestamps=True`, each word's `probability` is the arithmetic mean of its
+tokens' probabilities. LLM reports `token_logprobs` for the emitted tokens,
+excluding EOS, and their mean as `avg_logprob`. Greedy and beam scores include
+the repetition penalty. Long-form results also include scores on each chunk.
+Empty output has no average. The scores describe token likelihood under the model.
+
+Use `--confidence --json` to include the same fields in CLI output.
 
 The LLM's output is the model's own, repeats included: nothing is detected or filtered. On audio with no speech it can loop until `max_new_tokens`, which `stop_reason` reports. To discourage that, pass `repetition_penalty`, which works as in faster-whisper: `model.transcribe(audio, lang="eng_Latn", repetition_penalty=1.1)`. Values above 1 penalize tokens already generated, and the default of 1 changes nothing.
 

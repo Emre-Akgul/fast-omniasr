@@ -1,0 +1,28 @@
+{
+  "model": "EmreAkgul/omniASR-LLM-300M-v2-ONNX",
+  "revision": "733a90f4b083ddc45a80235fba9491897e51f292",
+  "sample": "en_us_10233995782544396174.flac repeated 14 times at 16 kHz",
+  "protocol": "End-to-end transcribe_long calls. Run order alternates between batch sizes; first call includes session initialization.",
+  "device": "cpu",
+  "precision": "fp32",
+  "onnxruntime": "1.23.2",
+  "audio": "omni-143-repeat-en.wav",
+  "audio_seconds": 60.48,
+  "chunk_count": 14,
+  "batch_size": 4,
+  "chunk_length": 4.32,
+  "max_new_tokens": 24,
+  "lang": "eng_Latn",
+  "seconds_by_batch_size": {
+    "1": [
+      134.02582737199918,
+      143.09762339999725
+    ],
+    "4": [
+      116.73462022300009,
+      119.48242132800078
+    ]
+  },
+  "median_speedup": 1.1731729808840383,
+  "result_parity": true
+}
