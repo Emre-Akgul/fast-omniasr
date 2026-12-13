@@ -9,7 +9,14 @@ from pathlib import Path
 
 import numpy as np
 
-from ..audio import DEFAULT_CHUNK_LENGTH, load_audio, prepare_chunks, prepare_transcription_audio
+from ..audio import (
+    DEFAULT_CHUNK_LENGTH,
+    AudioSource,
+    is_audio_source,
+    load_audio,
+    prepare_chunks,
+    prepare_transcription_audio,
+)
 from ..options import (
     check_batch_size,
     check_beam_size,
@@ -423,20 +430,20 @@ class OmniASRLLM:
 
     def transcribe(
         self,
-        audio: str | Path | np.ndarray,
+        audio: AudioSource | np.ndarray,
         *,
         sample_rate: int = 16000,
         max_new_tokens: int = 512,
         lang: str | None = None,
-        convert_audio: bool = False,
+        convert_audio: bool = True,
         repetition_penalty: float = 1,
         beam_size: int = 1,
         length_norm: bool = False,
     ) -> LLMTranscription:
         """Greedy-decode one clip. `lang` conditions on an upstream language code
         (e.g. "eng_Latn"); without it the model's learned no-language row is used.
-        `convert_audio=True` downmixes and resamples audio that isn't mono 16 kHz (the
-        `resample` extra); by default it is rejected. `repetition_penalty` above 1
+        Audio is downmixed and resampled to 16 kHz by default (the `resample` extra).
+        Set `convert_audio=False` to require mono 16 kHz input. `repetition_penalty` above 1
         discourages tokens already generated, as in faster-whisper; 1 leaves the model's
         output untouched. It can end loops on audio with no speech, but it can also end a
         transcript early, because a penalized token can lose to EOS, which is never
@@ -451,7 +458,7 @@ class OmniASRLLM:
             max_new_tokens, repetition_penalty, beam_size, length_norm)
         waveform = (
             load_audio(audio, convert_audio=convert_audio)
-            if isinstance(audio, (str, Path))
+            if is_audio_source(audio)
             else prepare_transcription_audio(audio, sample_rate, convert_audio=convert_audio)
         )
         if waveform.shape[1] > 30 * 16000:
@@ -461,7 +468,7 @@ class OmniASRLLM:
                             beam_size, length_norm)
 
     def transcribe_batch(self, audios, *, sample_rate=16000, max_new_tokens=512,
-                         lang=None, convert_audio=False, repetition_penalty=1, batch_size=None):
+                         lang=None, convert_audio=True, repetition_penalty=1, batch_size=None):
         """Greedy-decode clips in input order with a shared or per-clip token budget.
 
         Updated ONNX bundles batch the decoder across unequal audio lengths.
@@ -474,7 +481,7 @@ class OmniASRLLM:
             batch_size = check_batch_size(batch_size)
         check_flag("convert_audio", convert_audio)
         penalty = _check_repetition_penalty(repetition_penalty)
-        if isinstance(audios, (str, Path, np.ndarray)):
+        if is_audio_source(audios) or isinstance(audios, np.ndarray):
             raise TypeError("Expected an iterable of clips. Wrap a single path or waveform in a list.")
         clips = list(audios)
         if isinstance(max_new_tokens, np.ndarray):
@@ -493,7 +500,7 @@ class OmniASRLLM:
         for index, clip in enumerate(clips):
             try:
                 audio = (load_audio(clip, convert_audio=convert_audio)
-                         if isinstance(clip, (str, Path))
+                         if is_audio_source(clip)
                          else prepare_transcription_audio(clip, sample_rate, convert_audio=convert_audio))
                 if audio.shape[1] > 30 * 16000:
                     raise ValueError("This runtime supports clips of at most 30 seconds")
@@ -617,13 +624,13 @@ class OmniASRLLM:
 
     def transcribe_long(
         self,
-        audio: str | Path | np.ndarray,
+        audio: AudioSource | np.ndarray,
         *,
         sample_rate: int = 16000,
         chunk_length: float = DEFAULT_CHUNK_LENGTH,
         max_new_tokens: int = 512,
         lang: str | None = None,
-        convert_audio: bool = False,
+        convert_audio: bool = True,
         repetition_penalty: float = 1,
         beam_size: int = 1,
         length_norm: bool = False,

@@ -232,8 +232,11 @@ def build_parser() -> argparse.ArgumentParser:
     transcribe = commands.add_parser("transcribe", help="transcribe audio files")
     transcribe.add_argument("audio", nargs="+", help="audio files")
     _load_options(transcribe)
-    transcribe.add_argument("--convert-audio", action="store_true",
-                            help="downmix and resample other formats (the resample extra)")
+    conversion = transcribe.add_mutually_exclusive_group()
+    conversion.add_argument("--convert-audio", action="store_true", default=True,
+                            help="downmix and resample other formats (default)")
+    conversion.add_argument("--strict-audio", action="store_false", dest="convert_audio",
+                            help="require mono 16 kHz input")
     transcribe.add_argument("--long", action="store_true",
                             help="cut long recordings into chunks (transcribe_long)")
     transcribe.add_argument("--chunk-length", type=float, help="seconds; implies --long")

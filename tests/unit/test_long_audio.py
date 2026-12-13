@@ -60,10 +60,10 @@ def test_fractional_chunk_lengths_keep_correct_times():
         (0, 0.25), (0.25, 0.5), (0.5, 0.75), (0.75, 1)]
 
 
-def test_conversion_is_opt_in_like_the_strict_api():
+def test_long_audio_has_a_strict_mode():
     with pytest.raises(ValueError, match="convert_audio=True"):
-        prepare_chunks(np.zeros((16000, 2), np.float32))
-    assert len(prepare_chunks(np.zeros((16000, 2), np.float32), convert_audio=True)) == 1
+        prepare_chunks(np.zeros((16000, 2), np.float32), convert_audio=False)
+    assert len(prepare_chunks(np.zeros((16000, 2), np.float32))) == 1
 
 
 def test_non_finite_audio_is_rejected():
