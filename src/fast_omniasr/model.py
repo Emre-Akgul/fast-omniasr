@@ -6,6 +6,8 @@ import numpy as np
 from .audio import (
     DEFAULT_CHUNK_LENGTH,
     SAMPLE_RATE,
+    AudioSource,
+    is_audio_source,
     load_audio,
     prepare_chunks,
     prepare_transcription_audio,
@@ -202,10 +204,10 @@ class OmniASR:
         return Transcription(self.tokenizer.decode(ids), tuple(ids), tuple(logits.shape),
                              words=words, token_times=times)
 
-    def transcribe(self, path: str | Path, *, convert_audio: bool = False,
+    def transcribe(self, path: AudioSource, *, convert_audio: bool = True,
                    word_timestamps: bool = False,
                    decoder: BeamSearchDecoder | None = None) -> Transcription:
-        """Transcribe a mono 16 kHz file. `convert_audio=True` downmixes and resamples other
+        """Transcribe a file or a binary stream. By default, downmix and resample other
         formats first (the `resample` extra); by default they are rejected.
         `word_timestamps=True` also sets `.words` and `.token_times`; see docs/timestamps.md.
         Decoding is greedy unless `decoder` is a BeamSearchDecoder (beam search, optionally
@@ -216,11 +218,12 @@ class OmniASR:
                                 decoder)
 
     def transcribe_numpy(self, waveform: np.ndarray, sample_rate: int = 16000,
-                         *, convert_audio: bool = False,
+                         *, convert_audio: bool = True,
                          word_timestamps: bool = False,
                          decoder: BeamSearchDecoder | None = None) -> Transcription:
         """Transcribe a mono 16 kHz waveform. `convert_audio=True` also takes other rates and
-        (samples, channels) arrays (the `resample` extra); by default they are rejected.
+        (samples, channels) arrays (the `resample` extra). Set `convert_audio=False`
+        to require mono 16 kHz audio.
         `word_timestamps=True` also sets `.words` and `.token_times`; see docs/timestamps.md.
         `decoder` is as for transcribe()."""
         check_flag("word_timestamps", word_timestamps)
@@ -230,7 +233,7 @@ class OmniASR:
                                 decoder)
 
     def transcribe_batch(self, audios, sample_rate: int = 16000, *,
-                         batch_size: int = DEFAULT_BATCH_SIZE, convert_audio: bool = False,
+                         batch_size: int = DEFAULT_BATCH_SIZE, convert_audio: bool = True,
                          word_timestamps: bool = False,
                          decoder: BeamSearchDecoder | None = None) -> list[Transcription]:
         """Transcribe a list of clips (file paths or waveforms at `sample_rate`), returning
@@ -241,21 +244,21 @@ class OmniASR:
         times the longest clip in a batch. Options are as for transcribe()."""
         if self.closed:
             raise RuntimeError("This OmniASR model is closed")
-        if isinstance(audios, (str, Path, np.ndarray)):
+        if is_audio_source(audios) or isinstance(audios, np.ndarray):
             raise TypeError("transcribe_batch takes a list of file paths or waveforms; use "
                             "transcribe() or transcribe_numpy() for a single clip")
         batch_size = check_batch_size(batch_size)
         check_flag("word_timestamps", word_timestamps)
         _check_decoder(decoder)
         clips = [load_audio(audio, convert_audio=convert_audio)
-                 if isinstance(audio, (str, Path))
+                 if is_audio_source(audio)
                  else prepare_transcription_audio(audio, sample_rate, convert_audio=convert_audio)
                  for audio in audios]
         return self._transcribe_many(clips, word_timestamps, batch_size, decoder)
 
-    def transcribe_long(self, audio: str | Path | np.ndarray, sample_rate: int = 16000, *,
+    def transcribe_long(self, audio: AudioSource | np.ndarray, sample_rate: int = 16000, *,
                         chunk_length: float = DEFAULT_CHUNK_LENGTH,
-                        convert_audio: bool = False, vad_filter: bool = False,
+                        convert_audio: bool = True, vad_filter: bool = False,
                         vad_options=None, word_timestamps: bool = False,
                         batch_size: int = 1,
                         decoder: BeamSearchDecoder | None = None) -> Transcription:

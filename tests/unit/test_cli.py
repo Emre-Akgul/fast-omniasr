@@ -106,7 +106,7 @@ def test_unset_options_keep_the_library_defaults(ctc):
     run("transcribe", "a.wav", "--model", "m")
     assert ctc.loads == [("m", {"revision": None, "cache_dir": None, "local_files_only": False,
                                 "backend": "onnx"})]
-    assert ctc.calls == [("transcribe", "a.wav", {"convert_audio": False,
+    assert ctc.calls == [("transcribe", "a.wav", {"convert_audio": True,
                                                   "word_timestamps": False})]
 
 
@@ -143,7 +143,7 @@ def test_word_timestamps_in_json(ctc, capsys):
 def test_long_audio_options(ctc, flags, options):
     assert run("transcribe", "a.wav", "--model", "m", *flags) == 0
     assert ctc.calls == [("transcribe_long", "a.wav",
-                          {"convert_audio": False, "word_timestamps": False, **options})]
+                          {"convert_audio": True, "word_timestamps": False, **options})]
 
 
 def test_a_failed_file_does_not_stop_the_rest(ctc, capsys):
@@ -224,7 +224,7 @@ def test_llm_options_reach_the_model(llm, capsys):
     assert capsys.readouterr().out == "words\n"
     assert llm.loads == [("m", {"revision": None, "cache_dir": None, "local_files_only": False,
                                 "low_memory": True})]
-    assert llm.calls == [("transcribe", "a.wav", {"convert_audio": False, "lang": "eng_Latn",
+    assert llm.calls == [("transcribe", "a.wav", {"convert_audio": True, "lang": "eng_Latn",
                                                   "max_new_tokens": 9,
                                                   "repetition_penalty": 1.1})]
 
@@ -282,7 +282,7 @@ def test_beam_search_weights_need_what_they_weigh(flags, needed, capsys):
 
 def test_llm_beam_size_reaches_the_model(llm):
     run("transcribe", "a.wav", "--model", "m", "--kind", "llm", "--beam-size", "3")
-    assert llm.calls == [("transcribe", "a.wav", {"convert_audio": False, "beam_size": 3})]
+    assert llm.calls == [("transcribe", "a.wav", {"convert_audio": True, "beam_size": 3})]
 
 
 def test_inspect_reports_the_model(ctc, capsys):

@@ -2,8 +2,9 @@
 import math
 import numbers
 import operator
-from pathlib import Path
-from typing import NamedTuple
+from io import BytesIO
+from os import PathLike
+from typing import BinaryIO, NamedTuple
 
 import numpy as np
 import soundfile as sf
@@ -14,6 +15,8 @@ MIN_AUDIO_SAMPLES = 400
 SAMPLE_RATE = 16000
 MIN_SAMPLE_RATE = 1000  # of audio to convert
 MAX_SAMPLE_RATE = 1000000
+AudioSource = str | PathLike[str] | BinaryIO
+
 DEFAULT_CHUNK_LENGTH = 15.0  # seconds; see docs/long-audio.md
 
 
@@ -101,8 +104,8 @@ def prepare_transcription_audio(waveform, sample_rate, *, convert_audio=False):
     """Reuse prepared audio or prepare raw audio for the clip APIs."""
     if isinstance(waveform, np.ndarray) and waveform.ndim == 2 and waveform.shape[0] == 1:
         check_flag("convert_audio", convert_audio)
-        if waveform.dtype != np.float32 or sample_rate != SAMPLE_RATE or convert_audio:
-            raise ValueError("Prepared audio must be float32 at 16 kHz with convert_audio=False")
+        if waveform.dtype != np.float32 or sample_rate != SAMPLE_RATE:
+            raise ValueError("Prepared audio must be float32 at 16 kHz")
         if waveform.shape[1] < MIN_AUDIO_SAMPLES:
             raise ValueError(f"At least {MIN_AUDIO_SAMPLES} samples are required by the feature extractor")
         if not np.isfinite(waveform).all():
@@ -111,8 +114,64 @@ def prepare_transcription_audio(waveform, sample_rate, *, convert_audio=False):
     return prepare_audio(waveform, sample_rate, convert_audio=convert_audio)
 
 
-def load_audio(path: str | Path, *, convert_audio: bool = False) -> np.ndarray:
-    audio, sample_rate = sf.read(path, dtype="float32")
+def is_audio_source(audio) -> bool:
+    return isinstance(audio, (str, PathLike)) or callable(getattr(audio, "read", None))
+
+
+def _read_media(stream):
+    try:
+        import av
+    except ImportError as exc:
+        raise ImportError(
+            "This audio format requires PyAV: pip install 'fast-omniasr[media]'"
+        ) from exc
+
+    frames = []
+    with av.open(stream, mode="r") as container:
+        if not container.streams.audio:
+            raise ValueError("Media contains no audio stream")
+        resampler = None
+        for frame in container.decode(audio=0):
+            if resampler is None:
+                rate = frame.sample_rate
+                resampler = av.AudioResampler(format="fltp", layout=frame.layout, rate=rate)
+            frame.pts = None
+            frames.extend(item.to_ndarray().T for item in resampler.resample(frame))
+        if resampler is None:
+            raise ValueError("Media contains no decoded audio")
+        frames.extend(item.to_ndarray().T for item in resampler.resample(None))
+    audio = np.concatenate(frames, axis=0)
+    return (audio[:, 0] if audio.shape[1] == 1 else audio), rate
+
+
+def _read_audio_stream(stream):
+    try:
+        start = stream.tell()
+        stream.seek(start)
+    except (AttributeError, OSError):
+        stream = BytesIO(stream.read())
+        start = 0
+
+    # Use the current stream position as the start of the media file.
+    if start:
+        stream = BytesIO(stream.read())
+    try:
+        return sf.read(stream, dtype="float32")
+    except sf.LibsndfileError:
+        stream.seek(0)
+        return _read_media(stream)
+
+
+def _read_audio(source: AudioSource):
+    if isinstance(source, (str, PathLike)):
+        with open(source, "rb") as stream:
+            return _read_audio_stream(stream)
+    return _read_audio_stream(source)
+
+
+def load_audio(path: AudioSource, *, convert_audio: bool = True) -> np.ndarray:
+    """Decode and normalize audio from a local path or binary stream."""
+    audio, sample_rate = _read_audio(path)
     return prepare_audio(audio, sample_rate, convert_audio=convert_audio)
 
 
@@ -175,8 +234,8 @@ def _speech_chunks(mono: np.ndarray, chunk_length: float, options) -> list:
     return chunks
 
 
-def prepare_chunks(audio: str | Path | np.ndarray, sample_rate: int = SAMPLE_RATE, *,
-                   chunk_length: float = DEFAULT_CHUNK_LENGTH, convert_audio: bool = False,
+def prepare_chunks(audio: AudioSource | np.ndarray, sample_rate: int = SAMPLE_RATE, *,
+                   chunk_length: float = DEFAULT_CHUNK_LENGTH, convert_audio: bool = True,
                    max_chunk_length: float | None = None, vad_filter: bool = False,
                    vad_options=None):
     """Cut one recording at fixed intervals, with no overlap: a list of AudioChunk. Each
@@ -190,8 +249,8 @@ def prepare_chunks(audio: str | Path | np.ndarray, sample_rate: int = SAMPLE_RAT
     check_flag("vad_filter", vad_filter)
     if vad_options is not None and not vad_filter:
         raise ValueError("vad_options needs vad_filter=True")
-    if isinstance(audio, (str, Path)):
-        audio, sample_rate = sf.read(audio, dtype="float32")
+    if is_audio_source(audio):
+        audio, sample_rate = _read_audio(audio)
     mono = _mono_16k(audio, sample_rate, convert_audio)
     if mono.size < MIN_AUDIO_SAMPLES:
         _normalize(mono)  # the usual error
