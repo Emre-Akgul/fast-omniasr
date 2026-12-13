@@ -83,6 +83,30 @@ def test_ctc_transcribes_fleurs_clip(ctc, clip):
     assert cer <= clip["max_cer"]["ctc"], f"CTC CER {cer:.1f} on {clip['file']}: {first.text!r}"
 
 
+@pytest.fixture(scope="module")
+def ctc_int8():
+    revision = os.environ.get("OMNIASR_CTC_INT8_REVISION")
+    if not revision:
+        pytest.skip("set OMNIASR_CTC_INT8_REVISION to validate the published INT8 bundle")
+
+    from fast_omniasr import OmniASR
+
+    repo, _ = _model("ctc")
+    with OmniASR.from_pretrained(repo, revision=revision, device="cpu", precision="int8",
+                                 cache_dir=_cache_dir()) as model:
+        yield model
+
+
+@pytest.mark.parametrize("clip", MANIFEST["clips"], ids=lambda c: c["fleurs_language"])
+def test_ctc_int8_transcribes_fleurs_clip(ctc_int8, clip):
+    waveform, sample_rate = _audio(clip)
+    first = ctc_int8.transcribe_numpy(waveform, sample_rate)
+    assert ctc_int8.transcribe_numpy(waveform, sample_rate) == first
+    # The published INT8 graph has a distinct accuracy baseline, including on ORT 1.32.
+    cer = _cer(clip["reference"], first.text)
+    assert cer <= clip["max_cer"]["ctc_int8"], f"CTC INT8 CER {cer:.1f} on {clip['file']}: {first.text!r}"
+
+
 def _stereo_44k(clip):
     """A FLEURS clip as a 44.1 kHz stereo recording, with the speech in both channels."""
     import soxr  # the resample extra: a missing one should fail this tier, not skip it

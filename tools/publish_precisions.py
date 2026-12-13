@@ -150,9 +150,17 @@ def main():
         return item.blob_id == hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
     changed = [name for name, entry in manifest.items() if not uploaded(name, entry)]
+    published_int8 = {name: entry for name, entry in previous.items() if name.startswith("int8/")}
+    if published_int8:
+        graph = args.directory / "model.onnx"
+        if llm or any(previous.get(name) != manifest.get(name) for name in
+                      ["model.onnx", "tokenizer.model",
+                       *(p.relative_to(args.directory).as_posix() for p in external_data_files(graph))]):
+            raise ValueError("Refusing to replace the FP32 source of a published INT8 variant")
+        manifest.update(published_int8)
     removed = sorted((previous.keys() - manifest.keys()) & stored.keys())
     config["files"] = manifest
-    config["precisions"] = ["fp32", *PRECISIONS]
+    config["precisions"] = ["fp32", *PRECISIONS, *(["int8"] if published_int8 else [])]
     config_path = args.directory / "config.precision.json"
     config_path.write_text(json.dumps(config, indent=2) + "\n")
 

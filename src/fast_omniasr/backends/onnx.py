@@ -55,7 +55,7 @@ class ONNXBackend:
         from ..precision import check_precision
         check_device(device)
         device_index = check_device_index(device_index, device)
-        check_precision(precision, device)
+        check_precision(precision, device, ctc=True)
         check_threads(threads)
         try:
             import onnxruntime as ort
@@ -70,7 +70,7 @@ class ONNXBackend:
         options.intra_op_num_threads = threads
         # With half-precision graphs the memory pattern planner grows the CUDA arena by
         # ~1 GiB once an input length repeats; without it fp16 300M stays at ~1.5 GiB.
-        options.enable_mem_pattern = precision == "fp32"
+        options.enable_mem_pattern = precision in ("fp32", "int8")
         providers = [(provider, cuda_provider_options(device_index))] if device == "cuda" else [provider]
         self.session = ort.InferenceSession(str(path), sess_options=options, providers=providers)
         self.session.disable_fallback()

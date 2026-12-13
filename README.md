@@ -4,23 +4,50 @@ A standalone inference runtime for [Meta's Omnilingual ASR](https://github.com/f
 
 ## Benchmark
 
-30-second clip on a consumer laptop GPU, through the public `OmniASR` API (`benchmarks/benchmark.py`, warm median of 10 runs, includes file load, normalization, inference and decoding):
+We transcribed the same ten-minute recording with the published 300M v2 models and
+upstream omnilingual-asr. The recording was assembled from pinned English FLEURS
+clips and split into 20-second spans. Wall time covers one complete transcription
+pass. Model loading is measured separately. Memory is peak usage per process.
+The runs used a server-class CPU and a CUDA device in the 40–48 GiB memory class.
 
-| Backend | Latency | Exact transcripts vs FP32 (40-clip FLEURS sample) |
-|---|---:|---:|
-| ONNX Runtime CUDA (FP32) | 358 ms | reference |
-| TensorRT FP32 | 374 ms | 40/40 |
-| TensorRT FP16 | **76 ms** | 34/40¹ |
+| Model | Runtime | Device | Precision | Batch | WER | Time | Peak RSS | Peak device memory |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| CTC | fast-omniasr batch export | CPU | FP32 | 1 | 21.41% | 33.51 s | 2,176 MiB | — |
+| CTC | fast-omniasr batch export | CPU | FP32 | 4 | 21.41% | 38.57 s | 4,746 MiB | — |
+| CTC | fast-omniasr | CPU | FP32 | 1 | 21.41% | 22.58 s | 2,324 MiB | — |
+| CTC | upstream | CPU | FP32 | 1 | 21.41% | 38.35 s | 3,256 MiB | — |
+| CTC | fast-omniasr | CPU | INT8 | 1 | 21.56% | 11.47 s | 1,270 MiB | — |
+| CTC | fast-omniasr batch export | CUDA | FP32 | 1 | 21.41% | 2.38 s | 1,650 MiB | 2,498 MiB |
+| CTC | fast-omniasr batch export | CUDA | FP32 | 4 | 21.41% | 2.27 s | 1,910 MiB | 3,546 MiB |
+| CTC | fast-omniasr | CUDA | FP32 | 1 | 21.41% | 1.95 s | 1,663 MiB | 2,502 MiB |
+| CTC | upstream | CUDA | FP32 | 1 | 21.41% | 2.23 s | 2,132 MiB | 2,388 MiB |
+| LLM | fast-omniasr | CPU | FP32 | 1 | 10.62% | 750.00 s | 7,972 MiB | — |
+| LLM | fast-omniasr | CPU | FP32 | 4 | 10.62% | 660.61 s | 13,319 MiB | — |
+| LLM | upstream | CPU | FP32 | 1 | 10.62% | 719.36 s | 13,224 MiB | — |
+| LLM | upstream | CPU | FP32 | 4 | 10.62% | 771.60 s | 13,226 MiB | — |
+| LLM | fast-omniasr | CUDA | BF16 | 4 | 10.62% | 38.80 s | 1,245 MiB | 7,646 MiB |
+| LLM | upstream | CUDA | BF16 | 4 | 10.62% | 13.94 s | 7,220 MiB | 5,678 MiB |
+| LLM | fast-omniasr | CUDA | FP16 | 4 | 10.62% | 24.46 s | 1,458 MiB | 9,780 MiB |
+| LLM | upstream | CUDA | FP16 | 4 | 10.62% | 13.04 s | 7,217 MiB | 5,678 MiB |
+| LLM | fast-omniasr | CUDA | FP32 | 1 | 10.62% | 52.63 s | 4,606 MiB | 9,696 MiB |
+| LLM | fast-omniasr | CUDA | FP32 | 4 | 10.62% | 32.22 s | 1,401 MiB | 15,852 MiB |
+| LLM | upstream | CUDA | FP32 | 1 | 10.62% | 56.89 s | 7,116 MiB | 7,902 MiB |
+| LLM | upstream | CUDA | FP32 | 4 | 10.62% | 28.25 s | 7,116 MiB | 11,770 MiB |
 
-¹ An earlier TensorRT and profile; on the current stack FP16 keeps 141/160 transcripts identical to FP32 on the larger FLEURS sample below.
+The [full JSON report](benchmarks/long_form.json) includes every precision and batch combination measured,
+serial and batched transcripts, model revisions, and the recording checksum. The
+published CTC ONNX graph runs serially with either requested batch size. Rows labeled
+`fast-omniasr batch export` use a separate batch-capable graph.
 
-**TensorRT FP16 trades a few near-tie token flips for speed.** On the 160-utterance, 8-language FLEURS sample with the current TensorRT, FP16 keeps 141/160 transcripts identical to FP32 and every language's WER within 0.5 points; `precision="mixed"` keeps the precision-sensitive convolutional front end in FP32 (150/160 identical, about twice the FP16 latency, still ~2.6× faster than FP32). The latency table above predates these measurements. See [Performance and accuracy](#performance-and-accuracy).
+```bash
+python benchmarks/benchmark_long.py --output benchmarks/long_form.json \
+  --ctc-revision dcb9aa89cc142268b8de41dd04b8b5a12a55ad4e \
+  --include-int8 --build-ctc-batch-export --threads 8
+```
 
-<details>
-<summary>Forward-only research harness numbers</summary>
-
-The same clip measured by the original exploration harness (H2D + inference + D2H only, no file load/decode, so not directly comparable to the table above): fairseq2 FP16 137.6 ms / 1,822 MiB, TensorRT FP16 79.8 ms / 1,380 MiB, TensorRT FP32 403.5 ms / 2,096 MiB. The harness's FP16 figure and the public API's closely agree (79.8 vs. 76.4 ms), which is what justifies quoting the public number as the headline.
-</details>
+See the [benchmark notes](benchmarks/README.md#ten-minute-transcription-comparison)
+for dependencies, preprocessing, and the CPU INT8 and batch-export commands. See
+[Performance and accuracy](#performance-and-accuracy) for the separate TensorRT results.
 
 ## Installation
 
@@ -80,7 +107,7 @@ fast-omniasr diagnose
 
 Output is UTF-8. With `--json`, `transcribe` writes one JSON object per line, one per audio file, with the same fields as the result object plus `path`. A file that fails gets `path` and `error` instead, the rest still run, and the exit code is 1. `inspect` and `diagnose` write one JSON object and `languages` one JSON array. Options for the other model kind, such as `--lang` on CTC, are usage errors. `--chunk-length` and `--vad` imply `--long`, which uses `transcribe_long`. `diagnose` loads no model and lists versions, ONNX Runtime providers, whether TensorRT imports, and cached models. `inspect` loads the model, so it needs the same extras as `transcribe`. `languages` downloads only the code table and prints codes in lower case, and `--lang` accepts either case. `python -m fast_omniasr` works the same way. `--beam-size`, `--lm`, `--lm-weight`, `--word-bonus`, `--hotword` (repeatable) and `--hotword-weight` select CTC beam search (see below); `--beam-size` also sets the LLM's beam search.
 
-### Precision (fp32, fp16, bf16)
+### Precision (fp32, fp16, bf16, int8)
 
 Every published model — CTC and LLM — ships float32 graphs plus `fp16/` and `bf16/`
 variants. Pass `precision=` to `from_pretrained`; only that variant (and the shared
@@ -95,6 +122,7 @@ model = OmniASR.from_pretrained("EmreAkgul/omniASR-CTC-1B-v2-ONNX", device="cuda
 | `fp32` (default) | CPU, CUDA | Reference; matches fairseq2 |
 | `fp16` | CPU, CUDA | MatMul weights in half precision: roughly half the download and weight memory, ~1.5-2.5x faster on GPU; no speedup on CPU |
 | `bf16` | CUDA on Ampere or newer GPUs | Same as fp16 with bfloat16; ONNX Runtime has no CPU bf16 kernels |
+| `int8` | CPU (CTC ONNX) | Dynamic quantization. Requires an `int8/model.onnx` variant in the model repository. |
 
 Only the MatMul weights are converted (`tools/convert_precision.py`): convolutions,
 normalization, softmax, audio inputs and logits stay float32, because a fully fp16 graph
@@ -151,24 +179,46 @@ Or supply local assets directly (no download, no `hub` extra needed):
 
 ```python
 model = OmniASR("dynamic.onnx", "omniASR_tokenizer_written_v2.model")
-result = model.transcribe_numpy(waveform, sample_rate=16000)  # or from a NumPy waveform
+result = model.transcribe(waveform, sample_rate=16000)  # or from a NumPy waveform
 ```
 
-Audio must be mono, 16 kHz, at least 400 samples; anything else is rejected, so what's transcribed is exactly what you passed in. To accept other formats, opt in with `convert_audio=True` on `transcribe`, `transcribe_numpy` or `OmniASRLLM.transcribe`:
+Input audio is downmixed to mono and resampled to 16 kHz by default. Install
+`fast-omniasr[resample]` to resample files and NumPy arrays. Install
+`fast-omniasr[media]` to also decode formats such as M4A, AAC, MP4 and WebM
+through PyAV. The file APIs accept local paths and binary file-like objects.
+At least 400 samples are required after conversion.
 
 ```python
-# pip install "fast-omniasr[resample]"
-result = model.transcribe("call-44khz-stereo.wav", convert_audio=True)
-result = model.transcribe_numpy(waveform, sample_rate=48000, convert_audio=True)
+result = model.transcribe("call-44khz-stereo.m4a")
+result = model.transcribe(waveform, sample_rate=48000)
+result = model.transcribe("mono-16khz.wav", convert_audio=False)
 ```
 
-This averages the channels of `(samples, channels)` audio and resamples to 16 kHz with [soxr](https://github.com/dofuuz/python-soxr). The channel order of NumPy input isn't guessed: an array with more channels than samples is rejected. The length limits apply to the converted audio.
+Use `convert_audio=False` in Python or `--strict-audio` in the CLI to
+require mono 16 kHz input. Stereo NumPy arrays use `(samples, channels)`.
 
 The clip APIs accept raw audio and normalize it once. If you already called
 `fast_omniasr.audio.prepare_audio()`, pass its float32 array of shape
-`(1, samples)` directly to `OmniASR.transcribe_numpy`, either model's
-`transcribe_batch` (as an item), or `OmniASRLLM.transcribe`. Use the default
-`sample_rate=16000` and `convert_audio=False`.
+`(1, samples)` directly to either model's `transcribe` or as an item in `transcribe_batch`. Use `sample_rate=16000`.
+
+Both runtimes accept the same audio inputs and return a `TranscriptionResult` with
+text, token IDs, chunks, and any available word timing. The runtimes also expose
+model-specific fields such as CTC `logits_shape` and LLM `stop_reason`. Both
+`transcribe_batch` methods default to four clips per batch and keep input order.
+
+```python
+from fast_omniasr import from_pretrained
+
+with from_pretrained(model_id) as model:
+    result = model.transcribe(waveform, sample_rate=16000)
+    print(result.text)
+```
+
+`from_pretrained` recognizes the published OmniASR model names. Pass `kind="ctc"`
+or `kind="llm"` for custom repo names. Existing CTC `transcribe_numpy()` and
+`transcribe(path=...)` calls still work with a `DeprecationWarning`. Use
+`transcribe(audio=..., sample_rate=...)` for arrays and `transcribe(audio=...)`
+for files. Explicit LLM `batch_size=None` still means unlimited and is deprecated.
 
 For recordings longer than about 15 seconds, use `transcribe_long`, on `OmniASR` and `OmniASRLLM`. It cuts the audio every `chunk_length` seconds (default 15), transcribes the chunks, trims whitespace around each chunk, and joins nonempty text with a single space. The per-chunk and single-clip text retain the tokenizer output. There's no overlap handling, so a word on a cut can be damaged:
 
@@ -190,7 +240,7 @@ model = OmniASR("batch/model.onnx", "batch/tokenizer.model")
 results = model.transcribe_batch(["a.wav", "b.wav", waveform], batch_size=4)
 ```
 
-For CTC models, pass `word_timestamps=True` to `transcribe`, `transcribe_numpy`, `transcribe_batch` or `transcribe_long` to get word and token times, as faster-whisper does. In `transcribe_long` they are times in the original recording, even with `vad_filter=True`:
+For CTC models, pass `word_timestamps=True` to `transcribe`, `transcribe_batch` or `transcribe_long` to get word and token times, as faster-whisper does. In `transcribe_long` they are times in the original recording, even with `vad_filter=True`:
 
 ```python
 result = model.transcribe("speech.wav", word_timestamps=True)
@@ -202,7 +252,7 @@ They have 20 ms resolution, and a word's times cover only the frames where the m
 
 ### Beam search, language models and hotwords (CTC)
 
-CTC decoding is greedy by default: the most likely token in each frame, with repeats and blanks removed. Pass a `BeamSearchDecoder` as `decoder` to `transcribe`, `transcribe_numpy`, `transcribe_batch` or `transcribe_long` to run a CTC prefix beam search instead, which ranks whole transcripts by their probability summed over every alignment and can add an n-gram language model and hotwords:
+CTC decoding is greedy by default. It selects the most likely token in each frame, then removes repeats and blanks. Pass a `BeamSearchDecoder` as `decoder` to `transcribe`, `transcribe_numpy`, `transcribe_batch` or `transcribe_long` to run CTC prefix beam search. It ranks transcripts by their probability across all alignments and can use word- or character-level language models and hotwords.
 
 ```python
 from fast_omniasr import BeamSearchDecoder
@@ -264,6 +314,20 @@ limits of one, two and three decoder rows produced 0.149, 0.143 and 0.150
 clips per second. All tokens and stop reasons matched serial decoding.
 [Batch-size benchmark](benchmarks/llm_300m_v2_batch_sizes.json).
 
+The CLI accepts `--batch-size` for multiple input clips or long-form chunks.
+Use `--output-format srt` or `--output-format vtt` for subtitles. Subtitles use
+chunk times, with word bounds when CTC word timestamps are enabled. For multiple
+subtitle inputs, `--output-dir` writes a separate file for each recording.
+
+```bash
+fast-omniasr transcribe first.wav second.wav --model REPO --kind llm --lang eng_Latn \
+  --batch-size 4 --output-format vtt --output-dir subtitles
+```
+
+For long recordings, set `model.transcribe_long(audio, batch_size=4)` to decode
+up to four prepared chunks together with a supported ONNX model. Greedy batching
+preserves chunk order and times. The default is one chunk at a time.
+
 On the three committed FLEURS clips with the 300M v2 fp16 model and token limits of
 4, 32 and 64, the median time for all three clips was 0.70 s batched and 0.99 s
 serially. All three token sequences and stop reasons matched. At a 1,502-position
@@ -291,6 +355,17 @@ for the longest requested prefix plus its
 token budget. Keep budgets close to expected output lengths to limit memory.
 [Shared-cache benchmark](benchmarks/llm_300m_v2_shared_cache_probe.json).
 
+Pass `confidence=True` to the single-clip, batched, or long-form API to
+collect model scores. CTC reports `token_probabilities` from each emitted
+token's first aligned frame and `avg_logprob` over those tokens. With
+`word_timestamps=True`, each word's `probability` is the arithmetic mean of its
+tokens' probabilities. LLM reports `token_logprobs` for the emitted tokens,
+excluding EOS, and their mean as `avg_logprob`. Greedy and beam scores include
+the repetition penalty. Long-form results also include scores on each chunk.
+Empty output has no average. The scores describe token likelihood under the model.
+
+Use `--confidence --json` to include the same fields in CLI output.
+
 The LLM's output is the model's own, repeats included: nothing is detected or filtered. On audio with no speech it can loop until `max_new_tokens`, which `stop_reason` reports. To discourage that, pass `repetition_penalty`, which works as in faster-whisper: `model.transcribe(audio, lang="eng_Latn", repetition_penalty=1.1)`. Values above 1 penalize tokens already generated, and the default of 1 changes nothing.
 
 Use it only where loops are the bigger problem, because it can damage real transcripts. On the test clips, 1.1 and 1.2 ended the loops on silence and hum and left a single English sentence unchanged, even said four times, but they changed the text of a two-language clip. EOS is never penalized, so wherever a repeated token only narrowly beats it, the transcript ends there: on a 30-second clip, both values dropped the second sentence, about 40% of the output. It applies to the LLM only: CTC has no generation loop.
@@ -306,6 +381,32 @@ model = OmniASR("omniasr_fp16.engine", "omniASR_tokenizer_written_v2.model", bac
 
 `backend` defaults to `"onnx"` and is never inferred from the file extension. The TensorRT backend binds reusable device buffers sized to the engine's profile maximum and runs inference with `set_tensor_address` + `execute_async_v3` on its own CUDA stream via `cuda-python` — buffers are allocated once and reused across calls; a length outside the engine's `[min, max]` profile raises `ValueError` before touching the GPU. It runs on the CUDA device given by `device_index` (default: the current device), so `device` must be omitted or `"cuda"` and `threads` must be omitted; options a backend would ignore raise `ValueError` instead. `device` (`"cpu"`/`"cuda"`) and `threads` (a positive integer, default 4) are validated the same way for the ONNX CTC and LLM runtimes; the TorchScript LLM baseline rejects `threads` and `low_memory`. `device_index` picks the GPU, as in faster-whisper: `OmniASR(..., device="cuda", device_index=1)`, `OmniASR.from_pretrained(..., device="cuda", device_index=1)` (or `backend="tensorrt"`) and `OmniASRLLM.from_pretrained(..., device="cuda", device_index=1)`, or `--device-index` on the command line. It sets ONNX Runtime's `device_id`, keeps the LLM's GPU-resident K/V cache on that GPU, and builds, caches and loads TensorRT engines on it. When TensorRT switches devices it returns the calling thread to its previous device only if that device was already in use, so a process pinned to GPU 1 doesn't also open a context on GPU 0; a thread that had not chosen a GPU is left on `device_index`. The default (`None`) is GPU 0 for ONNX Runtime and the current CUDA device for TensorRT, as before. It needs `device="cuda"`, and an index with no GPU behind it raises an error.
 </details>
+
+### LLM decoding safeguards
+
+Pass `safeguards` to LLM `transcribe`, `transcribe_batch`, or `transcribe_long`.
+The same settings apply to every clip or long-form chunk.
+
+```python
+from fast_omniasr.llm import DecodingSafeguards
+
+checks = DecodingSafeguards(
+    no_repeat_ngram_size=3,
+    compression_ratio_threshold=2.4,
+    avg_logprob_threshold=-1.0,
+    fallback_beam_size=2,
+)
+result = model.transcribe_long("meeting.wav", lang="eng_Latn", safeguards=checks)
+for chunk in result.chunks:
+    print(chunk.safeguards_triggered, chunk.fallback_used)
+```
+
+The n-gram guard prevents repeated sequences of generated tokens. The compression
+ratio is UTF-8 text bytes divided by its zlib-compressed size. The average log
+probability is over emitted tokens, excluding EOS, and is unavailable for empty
+transcripts. A threshold can flag a result or, with `fallback_beam_size`, retry a
+flagged greedy clip once with beam search and return the retry. The result records
+which checks fired. These options are all opt-in.
 
 ## Export and engine building
 
@@ -408,7 +509,7 @@ python tools/fleurs_eval.py run --model ctc --backend tensorrt --precision mixed
 
 An earlier 40-clip English/Turkish experiment on an older TensorRT and profile reported 34/40 identical FP16 transcripts; those numbers are superseded by the measurements above.
 
-No quantized (INT8 or weight-only) models are published. They were evaluated on the same sample against explicit quality and efficiency gates: on the GPU none passed (TensorRT INT8 is at most about 1.2× faster than `fp16` and loses accuracy in some languages unless the front end stays in FP32, which makes it slower than `fp16`); on the CPU, ONNX Runtime dynamic INT8 passed, about 1.9× faster than fp32 with 0.63× the memory, with little accuracy headroom in German. See [benchmarks/quantization](benchmarks/quantization/README.md) for the results and `tools/quantize_ctc.py` to rerun them.
+CPU dynamic INT8 is available for the CTC checkpoints in the [release table](benchmarks/quantization/README.md#published-cpu-int8). Load a published variant with `OmniASR.from_pretrained(repo_id, precision="int8", device="cpu")`. Each model card links to its per-language FLEURS report and FP32 reference.
 
 ## Benchmark and tests
 
