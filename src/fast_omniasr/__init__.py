@@ -1,10 +1,10 @@
 """Standalone OmniASR runtime. Conversion dependencies are deliberately separate."""
-from .beam_search import BeamSearchDecoder
+from .beam_search import BeamSearchDecoder, CharacterKenLM
 from .model import OmniASR, Transcription, TranscriptionChunk, Word
 from .results import TranscriptionChunkResult, TranscriptionResult
 from .tensorrt_builder import TensorRTBuildOptions
 
-__all__ = ["BeamSearchDecoder", "OmniASR", "TensorRTBuildOptions", "Transcription",
+__all__ = ["BeamSearchDecoder", "CharacterKenLM", "OmniASR", "TensorRTBuildOptions", "Transcription",
            "TranscriptionChunk", "TranscriptionChunkResult", "TranscriptionResult", "Word",
            "from_pretrained"]
 
