@@ -63,13 +63,19 @@ def main():
     parser.add_argument("--cache-dir", type=Path)
     parser.add_argument("--languages", nargs="+", default=["en_us", "tr_tr", "ckb_iq"])
     parser.add_argument("--per-language", type=int, default=3)
+    parser.add_argument("--batch-size", type=int, default=3)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     manifest = json.loads(MANIFEST.read_text())
-    if args.per_language < 1 or any(lang not in manifest["languages"] for lang in args.languages):
-        parser.error("Provide a positive sample count and languages from the FLEURS manifest")
+    if min(args.per_language, args.batch_size) < 1 or any(
+            lang not in manifest["languages"] for lang in args.languages):
+        parser.error("Provide positive sample and batch sizes and languages from the FLEURS manifest")
     paths = fetch_audio(manifest, args.audio_dir, args.languages, args.per_language, args.cache_dir)
-    groups = [(clips, manifest["languages"][lang]["lang"]) for lang, clips in paths.items()]
+    groups = [
+        (clips[start:start + args.batch_size], manifest["languages"][lang]["lang"])
+        for lang, clips in paths.items()
+        for start in range(0, len(clips), args.batch_size)
+    ]
 
     def load():
         return OmniASRLLM.from_pretrained(REPO, revision=REVISION, device="cuda",
@@ -83,6 +89,7 @@ def main():
     report = {
         "model": REPO, "revision": REVISION, "onnxruntime": ort.__version__,
         "fleurs_revision": manifest["revision"], "precision": "bf16",
+        "batch_size": args.batch_size,
         "clips": {lang: [path.name for path in clips] for lang, clips in paths.items()},
         "serial": serial_stats, "batched": batch_stats,
         "token_and_stop_parity": [a == b for a, b in zip(serial, batch, strict=True)],

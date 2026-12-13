@@ -238,9 +238,11 @@ left-padded prefixes together. Memory scales with the longest prefix and the num
 of clips supplied. The fp16 and bf16 variants store K/V tensors as float16, halving
 the bytes held per cached position. BF16 batches use the same decoder and cache as equivalent single-clip calls, in
 input order. This avoids replays and decoder reloads. On nine FLEURS clips,
-serial BF16 took 10.09 s and batched BF16 took 10.74 s.
-Older bundles and Torch models also process clips sequentially.
-[BF16 benchmark](https://github.com/Emre-Akgul/fast-omniasr/issues/124).
+serial BF16 took 10.08 s and batched BF16 took 10.73 s. On 18 clips, serial
+took 17.08 s and batched took 21.16 s, including 7.47 s of decoder swaps. All
+tokens and stop reasons matched on both samples. Older bundles and Torch
+models also process clips sequentially.
+[BF16 benchmark](benchmarks/llm_300m_v2_bf16_replay.json).
 
 On the three committed FLEURS clips with the 300M v2 fp16 model and token limits of
 4, 32 and 64, the median time for all three clips was 0.70 s batched and 0.99 s
