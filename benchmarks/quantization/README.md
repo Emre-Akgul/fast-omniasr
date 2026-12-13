@@ -12,7 +12,17 @@ This evaluation compared quantized variants on the 300M v2 checkpoint before the
   are all slower than the published fp16 graph.
 - **4-bit weights** fail the quality gate on 5 of 8 languages.
 
-The [300M](https://huggingface.co/EmreAkgul/omniASR-CTC-300M-ONNX/blob/0c1da32447fde10bdfc7d17ea2776b868957cd83/parity/ctc_int8.json) and [300M v2](https://huggingface.co/EmreAkgul/omniASR-CTC-300M-v2-ONNX/blob/dcb9aa89cc142268b8de41dd04b8b5a12a55ad4e/parity/ctc_int8.json) Hub revisions include the CPU dynamic INT8 graph and its release parity report. The release gate compares each candidate to its own FP32 source on all 160 pinned FLEURS clips.
+## Published CPU INT8
+
+| CTC checkpoint | Published assets | Quality and efficiency |
+| --- | --- | --- |
+| 300M | [INT8 graph](https://huggingface.co/EmreAkgul/omniASR-CTC-300M-ONNX/tree/0c1da32447fde10bdfc7d17ea2776b868957cd83/int8) | [FLEURS release report](https://huggingface.co/EmreAkgul/omniASR-CTC-300M-ONNX/blob/0c1da32447fde10bdfc7d17ea2776b868957cd83/parity/ctc_int8.json) |
+| 300M v2 | [INT8 graph](https://huggingface.co/EmreAkgul/omniASR-CTC-300M-v2-ONNX/tree/dcb9aa89cc142268b8de41dd04b8b5a12a55ad4e/int8) | [FLEURS release report](https://huggingface.co/EmreAkgul/omniASR-CTC-300M-v2-ONNX/blob/dcb9aa89cc142268b8de41dd04b8b5a12a55ad4e/parity/ctc_int8.json) |
+| 1B | [INT8 graph](https://huggingface.co/EmreAkgul/omniASR-CTC-1B-ONNX/tree/cd6c2b83b4ff7ab2e3169bf3158862cc20124263/int8) | [FLEURS release report](https://huggingface.co/EmreAkgul/omniASR-CTC-1B-ONNX/blob/cd6c2b83b4ff7ab2e3169bf3158862cc20124263/parity/ctc_int8.json) |
+| 1B v2 | [INT8 graph](https://huggingface.co/EmreAkgul/omniASR-CTC-1B-v2-ONNX/tree/72ad006be832583190306408982478cc04a52d72/int8) | [FLEURS release report](https://huggingface.co/EmreAkgul/omniASR-CTC-1B-v2-ONNX/blob/72ad006be832583190306408982478cc04a52d72/parity/ctc_int8.json) |
+| 3B | [INT8 graph](https://huggingface.co/EmreAkgul/omniASR-CTC-3B-ONNX/tree/f8a8d04df66331352416ba75c707b1604877669a/int8) | [FLEURS release report](https://huggingface.co/EmreAkgul/omniASR-CTC-3B-ONNX/blob/f8a8d04df66331352416ba75c707b1604877669a/parity/ctc_int8.json) |
+
+Each report compares the released graph with its FP32 source on all 160 pinned FLEURS clips.
 
 `tools/quantize_ctc.py` builds the variants, scores them on the pinned FLEURS sample
 (`benchmarks/fleurs/manifest.json`: 8 languages x 20 test utterances, 1,788 s of audio) and

@@ -6,6 +6,7 @@ import numpy as np
 
 DEVICES = ("cpu", "cuda")
 DEFAULT_THREADS = 4
+DEFAULT_BATCH_SIZE = 4
 
 # ONNX Runtime CUDA provider options shared by the CTC and LLM runtimes. TF32 stays off so
 # GPU results track the float32 reference. cuDNN 9.27 and newer pick a convolution that

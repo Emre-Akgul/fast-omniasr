@@ -159,14 +159,14 @@ def test_convert_audio_must_be_a_bool(flag):
         prepare_audio(np.zeros(800), convert_audio=flag)
 
 
-def test_load_audio_converts_a_stereo_file_only_when_asked(tmp_path):
+def test_load_audio_converts_a_stereo_file_by_default(tmp_path):
     pytest.importorskip("soxr")
     path = tmp_path / "stereo.wav"
     tone = _tone(44100)
     sf.write(path, np.stack([tone, tone], axis=1), 44100, subtype="FLOAT")
     with pytest.raises(ValueError, match="convert_audio=True"):
-        load_audio(path)
-    assert load_audio(path, convert_audio=True).shape == (1, 16000)
+        load_audio(path, convert_audio=False)
+    assert load_audio(path).shape == (1, 16000)
 
 
 class _Backend:
@@ -189,18 +189,18 @@ def _model():
     return model
 
 
-def test_ctc_entry_points_are_strict_unless_asked(tmp_path):
+def test_ctc_entry_points_offer_strict_mode(tmp_path):
     stereo = np.zeros((16000, 2), np.float32)
     path = tmp_path / "stereo.wav"
     sf.write(path, stereo, 16000, subtype="FLOAT")
     model = _model()
     with pytest.raises(ValueError, match="convert_audio=True"):
-        model.transcribe_numpy(stereo)
+        model.transcribe_numpy(stereo, convert_audio=False)
     with pytest.raises(ValueError, match="convert_audio=True"):
-        model.transcribe(path)
+        model.transcribe(path, convert_audio=False)
     assert model.backend.seen == []
-    model.transcribe_numpy(stereo, convert_audio=True)
-    model.transcribe(path, convert_audio=True)
+    model.transcribe_numpy(stereo)
+    model.transcribe(path)
     assert [audio.shape for audio in model.backend.seen] == [(1, 16000)] * 2
 
 
@@ -227,3 +227,64 @@ def test_clip_apis_reuse_prepared_quiet_audio():
     llm._decode = lambda waveform, *_: waveform
     with pytest.warns(UserWarning, match="lang"):
         np.testing.assert_array_equal(llm.transcribe(prepared), prepared)
+
+
+@pytest.mark.parametrize(("suffix", "encoder"), [
+    ("m4a", "aac"), ("mp4", "aac"), ("aac", "aac"), ("webm", "libopus"),
+])
+def test_media_formats_through_ctc_llm_and_cli(suffix, encoder, tmp_path, monkeypatch):
+    from io import BytesIO
+    from shutil import which
+    from subprocess import run
+
+    from fast_omniasr.cli import main
+    from fast_omniasr.llm import LLMTranscription, OmniASRLLM
+
+    pytest.importorskip("av")
+    pytest.importorskip("soxr")
+    ffmpeg = which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("ffmpeg is needed to generate media fixtures")
+    source = tmp_path / "source.wav"
+    media = tmp_path / f"speech.{suffix}"
+    rate = 48000 if suffix == "webm" else 44100
+    tone = _tone(rate)
+    sf.write(source, np.stack([tone, tone], axis=1), rate)
+    video = ["-f", "lavfi", "-i", "color=size=32x32:rate=5", "-shortest",
+             "-c:v", "mpeg4"] if suffix == "mp4" else []
+    run([ffmpeg, "-v", "error", "-i", str(source), *video,
+         "-c:a", encoder, str(media)], check=True, capture_output=True)
+
+    ctc = _model()
+    ctc.backend.close = lambda: None
+    ctc.transcribe(media)
+    stream = BytesIO(media.read_bytes())
+    llm = object.__new__(OmniASRLLM)
+    seen = []
+
+    def decode(audio, *_):
+        seen.append(audio)
+        return LLMTranscription("decoded", [1], "eos")
+
+    llm._decode = decode
+    llm._language = lambda _: None
+    llm.close = lambda: None
+    assert llm.transcribe(stream, lang="eng_Latn").text == "decoded"
+    assert not stream.closed
+    np.testing.assert_array_equal(ctc.backend.seen[0], seen[0])
+    assert seen[0].shape[0] == 1
+    assert 15500 <= seen[0].size <= 17000
+    monkeypatch.setattr(OmniASR, "from_pretrained", lambda *_, **__: ctc)
+    assert main(["transcribe", str(media), "--model", "owner/repo"]) == 0
+    assert main(["transcribe", str(media), "--model", "owner/repo", "--strict-audio"]) == 1
+    monkeypatch.setattr(OmniASRLLM, "from_pretrained", lambda *_, **__: llm)
+    assert main(["transcribe", str(media), "--model", "owner/repo", "--kind", "llm",
+                 "--lang", "eng_Latn"]) == 0
+
+
+def test_unreadable_media_explains_optional_extra(tmp_path, monkeypatch):
+    media = tmp_path / "broken.mp4"
+    media.write_bytes(b"not a soundfile")
+    monkeypatch.setitem(sys.modules, "av", None)
+    with pytest.raises(ImportError, match=r"fast-omniasr\[media\]"):
+        load_audio(media)

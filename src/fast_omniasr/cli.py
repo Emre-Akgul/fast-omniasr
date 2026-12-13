@@ -1,5 +1,6 @@
 """The `fast-omniasr` command. Heavy dependencies load only in the commands that need them."""
 import argparse
+import html
 import importlib.metadata
 import importlib.util
 import json
@@ -7,6 +8,7 @@ import os
 import platform
 import sys
 from dataclasses import asdict
+from pathlib import Path
 
 # Failures a user can act on, reported as a message rather than a traceback.
 EXPECTED_ERRORS = (ValueError, TypeError, RuntimeError, OSError, ImportError)
@@ -66,6 +68,8 @@ def _load(args):
 def _request(args) -> tuple[bool, dict]:
     """Whether to use transcribe_long, and its keyword arguments."""
     request = {"convert_audio": args.convert_audio}
+    if args.confidence:
+        request["confidence"] = True
     if args.kind == "ctc":
         request["word_timestamps"] = args.word_timestamps
         decoder = _decoder(args)
@@ -95,30 +99,130 @@ def _decoder(args):
     return BeamSearchDecoder(hotwords=args.hotword or (), **options)
 
 
-def _print_text(path: str, result, many: bool) -> None:
-    print(f"{path}: {result.text}" if many else result.text, flush=True)
-    for word in getattr(result, "words", ()):
-        print(f"{word.start:.2f}\t{word.end:.2f}\t{word.word}", flush=True)
+def _subtitle_time(seconds: float, separator: str) -> str:
+    minutes, rest = divmod(round(seconds * 1000), 60000)
+    hours, minutes = divmod(minutes, 60)
+    whole, milliseconds = divmod(rest, 1000)
+    return f"{hours:02}:{minutes:02}:{whole:02}{separator}{milliseconds:03}"
+
+
+def _subtitles(result, output_format: str) -> str:
+    separator = "," if output_format == "srt" else "."
+    cues = []
+    for chunk in result.chunks:
+        text = " ".join(chunk.text.split())
+        if not text:
+            continue
+        words = getattr(chunk, "words", ())
+        start, end = (words[0].start, words[-1].end) if words else (chunk.start, chunk.end)
+        start = max(0.0, start)
+        end = max(start + 0.001, end)
+        if output_format == "vtt":
+            text = html.escape(text, quote=False)
+        timecode = f"{_subtitle_time(start, separator)} --> {_subtitle_time(end, separator)}"
+        index = f"{len(cues) + 1}\n" if output_format == "srt" else ""
+        cues.append(f"{index}{timecode}\n{text}\n\n")
+    return ("WEBVTT\n\n" if output_format == "vtt" else "") + "".join(cues)
+
+
+def _render_result(path, result, output_format, label, confidence):
+    if output_format == "json":
+        fields = asdict(result, dict_factory=_unguarded_fields if confidence else _unscored_fields)
+        return json.dumps({"path": path, **fields}, ensure_ascii=False, default=str) + "\n"
+    if output_format in {"srt", "vtt"}:
+        return _subtitles(result, output_format)
+    text = f"{path}: {result.text}\n" if label else f"{result.text}\n"
+    return text + "".join(f"{word.start:.2f}\t{word.end:.2f}\t{word.word}\n"
+                          for word in getattr(result, "words", ()))
+
+
+def _results(model, paths, long, request, batch_size):
+    if long:
+        if batch_size is not None:
+            request = {**request, "batch_size": batch_size}
+        transcribe = model.transcribe_long
+    else:
+        transcribe = model.transcribe
+        if batch_size is not None and batch_size > 1 and request.get("beam_size", 1) == 1:
+            batch_request = {key: value for key, value in request.items() if key != "beam_size"}
+            for offset in range(0, len(paths), batch_size):
+                group = paths[offset:offset + batch_size]
+                if len(group) > 1:
+                    try:
+                        results = model.transcribe_batch(group, batch_size=batch_size, **batch_request)
+                        paired = list(zip(group, results, strict=True))
+                    except Exception:  # noqa: BLE001 -- isolate a bad input in the batch
+                        yield from _results(model, group, False, request, None)
+                    else:
+                        for path, result in paired:
+                            yield path, result, None
+                else:
+                    yield from _results(model, group, False, request, None)
+            return
+    for path in paths:
+        try:
+            result = transcribe(path, **request)
+        except Exception as exc:  # noqa: BLE001 -- one bad file must not stop the rest
+            yield path, None, exc
+        else:
+            yield path, result, None
+def _unscored_fields(items):
+    added = {"token_probabilities", "token_logprobs", "avg_logprob", "probability"}
+    return _unguarded_fields((key, value) for key, value in items if key not in added)
+
+
+def _unguarded_fields(items):
+    return {key: value for key, value in items
+            if key not in ("safeguards_triggered", "fallback_used") or value}
+
+
 
 
 def _transcribe(args) -> int:
-    failed = False
+    output_format = args.output_format or ("json" if args.json else "text")
+    if args.json and output_format != "json":
+        raise ValueError("--json conflicts with this --output-format")
+    subtitles = output_format in {"srt", "vtt"}
+    if subtitles and len(args.audio) > 1 and args.output_dir is None:
+        raise ValueError("Use --output-dir to write subtitles for multiple inputs")
+    if args.batch_size is not None:
+        from .options import check_batch_size
+
+        check_batch_size(args.batch_size)
     long, request = _request(args)
-    model = _load(args)
-    with model:
-        for path in args.audio:
+    if subtitles and not long:
+        long = True
+        request["vad_filter"] = False
+    failed = False
+    written = set()
+    output_dir = args.output_dir
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+    with _load(args) as model:
+        for path, result, error in _results(model, args.audio, long, request, args.batch_size):
             try:
-                result = (model.transcribe_long if long else model.transcribe)(path, **request)
-            except Exception as exc:  # noqa: BLE001 -- one bad file must not stop the rest
+                if error is not None:
+                    raise error
+                content = _render_result(path, result, output_format,
+                                         output_dir is None and len(args.audio) > 1, args.confidence)
+                if output_dir is None:
+                    print(content, end="", flush=True)
+                else:
+                    suffix = "txt" if output_format == "text" else output_format
+                    stem = Path(path).stem
+                    destination = output_dir / f"{stem}.{suffix}"
+                    number = 2
+                    while destination in written:
+                        destination = output_dir / f"{stem}-{number}.{suffix}"
+                        number += 1
+                    with destination.open("x", encoding="utf-8", newline="\n") as stream:
+                        stream.write(content)
+                    written.add(destination)
+            except Exception as exc:  # noqa: BLE001 -- keep processing after a per-file error
                 failed = True
-                if args.json:
+                if output_format == "json" and output_dir is None:
                     _write_json({"path": path, "error": str(exc)})
                 print(f"error: {path}: {exc}", file=sys.stderr, flush=True)
-                continue
-            if args.json:
-                _write_json({"path": path, **asdict(result)})
-            else:
-                _print_text(path, result, len(args.audio) > 1)
     return 1 if failed else 0
 
 
@@ -232,13 +336,22 @@ def build_parser() -> argparse.ArgumentParser:
     transcribe = commands.add_parser("transcribe", help="transcribe audio files")
     transcribe.add_argument("audio", nargs="+", help="audio files")
     _load_options(transcribe)
-    transcribe.add_argument("--convert-audio", action="store_true",
-                            help="downmix and resample other formats (the resample extra)")
+    conversion = transcribe.add_mutually_exclusive_group()
+    conversion.add_argument("--convert-audio", action="store_true", default=True,
+                            help="downmix and resample other formats (default)")
+    conversion.add_argument("--strict-audio", action="store_false", dest="convert_audio",
+                            help="require mono 16 kHz input")
+    transcribe.add_argument("--batch-size", type=int,
+                            help="maximum clips or long-form chunks per batch")
+    transcribe.add_argument("--output-format", choices=("text", "json", "srt", "vtt"),
+                            help="write text, JSON, or timestamped subtitles")
+    transcribe.add_argument("--output-dir", type=Path, help="write one file per input here")
     transcribe.add_argument("--long", action="store_true",
                             help="cut long recordings into chunks (transcribe_long)")
     transcribe.add_argument("--chunk-length", type=float, help="seconds; implies --long")
     transcribe.add_argument("--vad", action="store_true",
                             help="cut at silence with Silero VAD; implies --long")
+    transcribe.add_argument("--confidence", action="store_true", help="include token confidence scores")
     transcribe.add_argument("--word-timestamps", action="store_true", help="CTC only")
     transcribe.add_argument("--lang", help="LLM only: language code such as eng_Latn")
     transcribe.add_argument("--max-new-tokens", type=int, help="LLM only")
