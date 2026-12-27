@@ -82,7 +82,7 @@ jobs:
       - name: Install the wheel with one extra
         run: |
           if [ "${{ matrix.extra }}" = llm ]; then
-            python -m pip install 'torch>=2.8,<3' --index-url https://download.pytorch.org/whl/cpu
+            python -m pip install 'torch>=2.8,<2.16' --index-url https://download.pytorch.org/whl/cpu
           fi
           python -m pip install "$(ls dist/*.whl)[${{ matrix.extra }}]"
       - run: python tests/packaging/smoke.py ${{ matrix.extra }}

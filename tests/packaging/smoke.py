@@ -80,6 +80,7 @@ def llm():
     from fast_omniasr.llm import OmniASRLLM  # noqa: F401
 
     assert torch.zeros(2).sum().item() == 0
+    assert hasattr(torch.jit, "load")  # the TorchScript backend; removed in torch 2.16
 
 
 def resample():
