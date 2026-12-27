@@ -667,7 +667,7 @@ gate on long or noisy input.
 
 The exported TorchScript graphs remain available as a correctness baseline (CPU float32,
 batch one, clips up to 30 seconds), with PyTorch as the only extra dependency
-(`pip install "fast-omniasr[llm]"`):
+(`pip install "fast-omniasr[llm]"`; PyTorch 2.8 to 2.15, since 2.16 removed TorchScript loading):
 
 ```python
 from fast_omniasr.llm import OmniASRLLM
